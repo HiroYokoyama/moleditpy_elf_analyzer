@@ -401,3 +401,60 @@ def test_valence_elf_noted_in_csv_and_cube(tmp_path):
     sl_plain = elf.evaluate_plane(plain, plane, margin=1.0, size=10)
     assert not sl_plain.valence_elf
     assert "Valence ELF" not in elf.slice_to_csv(sl_plain)
+
+
+def test_numerical_regression_points_and_full_grid():
+    """Pinned point-wise and full-3D-grid ELF regression values across five molecules."""
+    cases = [
+        (
+            "h2o_631gd.wfn",
+            [[0.0, 0.0, 1.0], [0.5, 0.8, 0.0]],
+            [0.6968970658, 0.4359688853],
+            [0.8420835607, 0.8056974399],
+        ),
+        (
+            "benzene.wfn",
+            [[0.0, 0.0, 0.0], [0.0, 2.6, 0.0]],
+            [0.0197884722, 0.2893812571],
+            [0.0163834575, 0.9437084424],
+        ),
+        (
+            "cubane.wfn",
+            [[0.0, 0.0, 0.0], [1.4, 1.4, 0.0]],
+            [0.0293997937, 0.2300788077],
+            [0.0222522736, 0.9408243041],
+        ),
+        (
+            "ch2_triplet.wfn",
+            [[0.0, 0.0, 1.2], [1.0, 0.5, 0.0]],
+            [0.1735126714, 0.1566197393],
+            [0.7841262653, 0.7926252469],
+        ),
+        (
+            "gaussian_hi_lanl2dz.wfx",
+            [[0.0, 0.0, 2.0], [1.5, 0.0, 0.0]],
+            [1.1605573552, 0.0218148230],
+            [0.2071505213, 0.8465285161],
+        ),
+    ]
+    for fname, pts, exp_rho, exp_elf in cases:
+        wfn = load(fname)
+        rho, val = elf.evaluate_points(wfn, np.asarray(pts, dtype=float))
+        assert np.allclose(rho, exp_rho, rtol=1e-7, atol=1e-9), fname
+        assert np.allclose(val, exp_elf, rtol=1e-7, atol=1e-9), fname
+
+    # Full 3D grid regression on closed-shell H2O and open-shell CH2 triplet
+    grid_cases = [
+        ("h2o_631gd.wfn", (10, 18, 13), 54.65059362, 0.54472197, 0.99936150, 631),
+        ("ch2_triplet.wfn", (10, 21, 12), 79.49793874, 0.73578545, 0.99993153, 1304),
+    ]
+    for fname, exp_shape, exp_int, exp_mean, exp_max, exp_gt08 in grid_cases:
+        wfn = load(fname)
+        grid = elf.compute_grid(wfn, spacing=0.35, margin=1.5)
+        assert grid is not None
+        assert grid.shape == exp_shape, fname
+        dv = grid.spacing**3
+        assert float(grid.elf.sum() * dv) == pytest.approx(exp_int, rel=1e-6), fname
+        assert float(grid.elf.mean()) == pytest.approx(exp_mean, rel=1e-6), fname
+        assert float(grid.elf.max()) == pytest.approx(exp_max, rel=1e-6), fname
+        assert int(np.sum(grid.elf > 0.8)) == exp_gt08, fname
