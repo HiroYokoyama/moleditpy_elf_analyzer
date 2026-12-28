@@ -1,0 +1,200 @@
+"""Unit tests for ELF calculation, 3D grids, isosurfaces, 2D slices, and settings."""
+
+import os
+
+import numpy as np
+import pytest
+
+from elf_analyzer import elf, settings
+from elf_analyzer.wavefunction import read_wfn
+
+FOLDER = os.path.join(os.path.dirname(__file__), "sample_outputs")
+
+
+def load(name):
+    return read_wfn(os.path.join(FOLDER, name))
+
+
+def test_single_orbital_heh_analytical_elf_is_unity():
+    """For a 2-electron closed-shell system (1 spatial MO), D = 0 so ELF = 1.0."""
+    wfn = load("heh_sto.wfn")
+    assert len(wfn.occupations) == 1
+    assert wfn.electrons == pytest.approx(2.0)
+    assert not elf.is_open_shell(wfn)
+
+    # Sample along the bond, off-axis, and far in vacuum
+    mid = 0.5 * (wfn.coords[0] + wfn.coords[1])
+    pts = np.vstack(
+        [
+            wfn.coords[0],
+            wfn.coords[1],
+            mid,
+            mid + [0.4, 0.5, -0.3],
+            mid + [1.2, -0.8, 0.6],
+            [50.0, 50.0, 50.0],
+        ]
+    )
+    rho, vals = elf.evaluate_points(wfn, pts)
+    assert np.all(rho[:5] >= elf.RHO_CUTOFF)
+    assert np.allclose(vals[:5], 1.0, atol=1e-12)
+    # Vacuum point below RHO_CUTOFF is set to 0.0
+    assert rho[5] < elf.RHO_CUTOFF
+    assert vals[5] == 0.0
+
+
+def test_closed_shell_matches_derivatives_and_spin_identity():
+    """Verify closed-shell ELF against wfn.derivatives() and spin-polarized identity."""
+    wfn = load("h2o_631gd.wfn")
+    assert not elf.is_open_shell(wfn)
+
+    o_pos = wfn.coords[0]
+    h1, h2 = wfn.coords[1], wfn.coords[2]
+    # Points in O-H bond, lone-pair region, and general off-plane point
+    oh_mid = 0.5 * (o_pos + h1)
+    bisector = (h1 - o_pos) + (h2 - o_pos)
+    bisector /= np.linalg.norm(bisector)
+    normal = np.cross(h1 - o_pos, h2 - o_pos)
+    normal /= np.linalg.norm(normal)
+    # Lone pairs lie behind O (-bisector) and out of the molecular plane (+/- normal)
+    lp_pt = o_pos - 0.7 * bisector + 0.8 * normal
+    pts = np.vstack([oh_mid, lp_pt, o_pos + [0.5, 0.3, 0.4]])
+
+    rho, vals = elf.evaluate_points(wfn, pts)
+    rho_sp, vals_sp = elf.evaluate_points(wfn, pts, spin_polarized=True)
+
+    # Spin-polarized Savin formula reduces identically to closed-shell for alpha == beta
+    assert np.allclose(rho, rho_sp, rtol=1e-12, atol=1e-12)
+    assert np.allclose(vals, vals_sp, rtol=1e-12, atol=1e-12)
+
+    # Independent check against wfn.derivatives()
+    d_rho, d_grad, _, d_g = wfn.derivatives(pts)
+    grad_sq = (d_grad**2).sum(axis=1)
+    expected_d = np.maximum(d_g - grad_sq / (8.0 * d_rho), 0.0)
+    expected_d0 = elf.C_F_CLOSED * (d_rho ** (5.0 / 3.0))
+    expected_elf = 1.0 / (1.0 + (expected_d / expected_d0) ** 2)
+    assert np.allclose(vals, expected_elf, rtol=1e-12, atol=1e-12)
+
+    # Physical check: water lone-pair region has high localization (ELF > 0.85)
+    assert vals[1] > 0.85
+    assert np.all((vals >= 0.0) & (vals <= 1.0))
+
+
+def test_open_shell_ch2_triplet_spin_polarized():
+    """Verify spin-polarized ELF on open-shell triplet CH2."""
+    wfn = load("ch2_triplet.wfn")
+    assert elf.is_open_shell(wfn)
+    spin_occ = wfn.spin_occupations()
+    assert spin_occ is not None
+    alpha_occ, beta_occ = spin_occ
+    assert alpha_occ.sum() == pytest.approx(5.0)
+    assert beta_occ.sum() == pytest.approx(3.0)
+
+    c_pos = wfn.coords[0]
+    h1 = wfn.coords[1]
+    pts = np.vstack(
+        [
+            0.5 * (c_pos + h1),
+            c_pos + [0.0, 0.0, 1.0],
+            c_pos + [0.6, -0.4, 0.8],
+            [60.0, 60.0, 60.0],
+        ]
+    )
+    rho_open, elf_open = elf.evaluate_points(wfn, pts)
+    rho_closed, elf_closed = elf.evaluate_points(wfn, pts, spin_polarized=False)
+
+    assert np.allclose(rho_open, rho_closed, rtol=1e-12, atol=1e-12)
+    assert np.all((elf_open >= 0.0) & (elf_open <= 1.0))
+    assert elf_open[3] == 0.0
+    # Open-shell spin-polarized ELF differs from naive closed-shell formula
+    assert not np.allclose(elf_open[:3], elf_closed[:3], atol=1e-3)
+
+    # Independent verification using explicit alpha/beta orbital evaluations
+    phi, dx, dy, dz = wfn._orbitals(pts[:3], 1)
+    first = [dx, dy, dz]
+    ra = (phi * phi) @ alpha_occ
+    rb = (phi * phi) @ beta_occ
+    ga = 0.5 * sum((d * d) @ alpha_occ for d in first)
+    gb = 0.5 * sum((d * d) @ beta_occ for d in first)
+    gsa = sum((2.0 * (phi * alpha_occ * d).sum(axis=1)) ** 2 for d in first)
+    gsb = sum((2.0 * (phi * beta_occ * d).sum(axis=1)) ** 2 for d in first)
+    d_val = np.maximum(ga - gsa / (8.0 * ra), 0.0) + np.maximum(
+        gb - gsb / (8.0 * rb), 0.0
+    )
+    d0 = elf.C_F_OPEN * (ra ** (5.0 / 3.0) + rb ** (5.0 / 3.0))
+    expected = 1.0 / (1.0 + (d_val / d0) ** 2)
+    assert np.allclose(elf_open[:3], expected, rtol=1e-12, atol=1e-12)
+
+
+def test_grid_isosurface_and_cancellation():
+    pytest.importorskip("pyvista")
+    wfn = load("h2o_631gd.wfn")
+    seen = []
+    grid = elf.compute_grid(
+        wfn, spacing=0.35, margin=2.0, progress=lambda _m, f: seen.append(f)
+    )
+    assert grid is not None
+    assert not grid.open_shell
+    assert seen and seen[-1] == pytest.approx(1.0)
+    assert grid.rho.shape == grid.elf.shape
+    assert grid.elf.min() >= 0.0
+    assert grid.elf.max() > 0.85
+
+    mesh = elf.isosurface_mesh(grid, isovalue=0.80, smooth=True)
+    assert mesh is not None and mesh.n_points > 0
+
+    assert (
+        elf.compute_grid(wfn, spacing=0.35, margin=2.0, cancelled=lambda: True) is None
+    )
+
+
+def test_2d_plane_slice_and_csv_export():
+    wfn = load("benzene.wfn")
+    atoms = elf.default_plane_atoms(wfn.coords, wfn.charges)
+    assert len(atoms) == 3
+
+    plane = elf.plane_through_atoms(wfn.coords, *atoms, offset=0.0)
+    sl = elf.evaluate_plane(wfn, plane, margin=2.0, size=30, chosen_atoms=atoms)
+    assert sl is not None
+    assert sl.elf.shape == (len(sl.a2), len(sl.a1))
+    assert sl.elf.min() >= 0.0 and sl.elf.max() > 0.85
+
+    # Coordinate plane
+    xy = elf.coordinate_plane(wfn.coords, "XY", offset=0.5)
+    sl_xy = elf.evaluate_plane(wfn, xy, margin=2.0, size=20)
+    assert sl_xy is not None and sl_xy.elf.shape == (len(sl_xy.a2), len(sl_xy.a1))
+
+    # Cancellation
+    assert (
+        elf.evaluate_plane(wfn, plane, margin=2.0, size=20, cancelled=lambda: True)
+        is None
+    )
+
+    # CSV export
+    csv_text = elf.slice_to_csv(sl_xy, source_name="benzene.wfn")
+    lines = csv_text.strip().splitlines()
+    assert lines[0].startswith("# ELF Analyzer v")
+    assert lines[1] == "# Source: benzene.wfn"
+    assert lines[2].startswith("u_angstrom,v_angstrom,")
+    assert len(lines) == 3 + sl_xy.elf.size
+
+
+def test_settings_sanitize(tmp_path):
+    bad = {
+        "grid_spacing": -1.0,
+        "isovalue": 2.5,
+        "surface_color": "invalid",
+        "slice_plane_mode": "diagonal",
+        "slice_colormap": "nonexistent",
+        "opacity": 0.6,
+    }
+    clean = settings.sanitize(bad)
+    assert clean["grid_spacing"] == settings.DEFAULTS["grid_spacing"]
+    assert clean["isovalue"] == settings.DEFAULTS["isovalue"]
+    assert clean["surface_color"] == settings.DEFAULTS["surface_color"]
+    assert clean["slice_plane_mode"] == settings.DEFAULTS["slice_plane_mode"]
+    assert clean["slice_colormap"] == settings.DEFAULTS["slice_colormap"]
+    assert clean["opacity"] == 0.6
+
+    p = tmp_path / "settings.json"
+    settings.save_settings(clean, path=str(p))
+    assert settings.load_settings(path=str(p)) == clean

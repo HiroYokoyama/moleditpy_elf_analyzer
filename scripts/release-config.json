@@ -1,0 +1,19 @@
+{
+  "source": "elf_analyzer/__init__.py",
+  "title": "ELF Analyzer",
+  "package": "elf_analyzer",
+  "archive": "elf_analyzer_{version}.zip",
+  "assets": [
+    "elf_analyzer_{version}.zip"
+  ],
+  "include": [
+    "README.md",
+    "LICENSE",
+    "COPYING",
+    "LICENSING.md"
+  ],
+  "exclude": [
+    "*/__pycache__/*",
+    "*/.git/*"
+  ]
+}

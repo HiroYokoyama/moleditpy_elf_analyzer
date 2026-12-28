@@ -1,0 +1,541 @@
+"""Main window and 3D viewer integration for the ELF Analyzer plugin."""
+
+from __future__ import annotations
+
+import logging
+import os
+
+import numpy as np
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QVBoxLayout,
+)
+
+from . import elf, settings
+from .slice_window import SliceWindow
+from .wavefunction import BOHR_TO_ANGSTROM, WfnError, read_wfn
+
+_LOG = logging.getLogger(__name__)
+_OVERLAY = "elf_surface"
+_HOST_MARKS = {
+    "selection_highlight",
+    "measurement_labels",
+    "move_group_highlight",
+    "move_selected_atoms_highlight",
+}
+_SAME_ATOM = 0.01  # Angstrom
+
+
+def discard(window):
+    """Shut down a closed window before releasing it."""
+    window._stop_worker()
+    window.close_slice()
+    window.timer.stop()
+    window.clear_overlay()
+    window.deleteLater()
+
+
+def build_molecule(wfn):
+    """Build an RDKit 3D molecule from *wfn* with distance-based bonds."""
+    from rdkit import Chem
+    from rdkit.Chem import rdDetermineBonds
+
+    mol = Chem.RWMol()
+    table = Chem.GetPeriodicTable()
+    for symbol in wfn.symbols:
+        try:
+            atomic_num = table.GetAtomicNumber(symbol)
+        except RuntimeError:
+            atomic_num = 0
+        mol.AddAtom(Chem.Atom(atomic_num))
+    conf = Chem.Conformer(len(wfn.symbols))
+    for i, pos in enumerate(wfn.coords * BOHR_TO_ANGSTROM):
+        conf.SetAtomPosition(i, pos.tolist())
+    mol.AddConformer(conf, assignId=True)
+    result = mol.GetMol()
+    try:
+        rdDetermineBonds.DetermineConnectivity(result)
+    except (ValueError, RuntimeError):
+        pass
+    return result
+
+
+def same_geometry(first, second):
+    """Whether two RDKit molecules have the same elements at the same positions."""
+    if first is None or second is None:
+        return False
+    if first.GetNumAtoms() != second.GetNumAtoms():
+        return False
+    if first.GetNumConformers() == 0 or second.GetNumConformers() == 0:
+        return False
+    if [a.GetAtomicNum() for a in first.GetAtoms()] != [
+        a.GetAtomicNum() for a in second.GetAtoms()
+    ]:
+        return False
+    c1 = np.array(first.GetConformer().GetPositions())
+    c2 = np.array(second.GetConformer().GetPositions())
+    return bool(np.allclose(c1, c2, atol=_SAME_ATOM))
+
+
+class _GridWorker(QThread):
+    progressed = Signal(str, float)
+    finished_grid = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, wfn, spacing, margin, parent=None):
+        super().__init__(parent)
+        self.wfn = wfn
+        self.spacing = spacing
+        self.margin = margin
+
+    def run(self):
+        try:
+            grid = elf.compute_grid(
+                self.wfn,
+                spacing=self.spacing,
+                margin=self.margin,
+                progress=lambda msg, frac: self.progressed.emit(msg, frac),
+                cancelled=self.isInterruptionRequested,
+            )
+        except (ValueError, RuntimeError, ArithmeticError, MemoryError, OSError) as exc:
+            self.failed.emit(str(exc))
+            return
+        if not self.isInterruptionRequested() and grid is not None:
+            self.finished_grid.emit(grid)
+
+
+class ElfDialog(QDialog):
+    """Main dialog of the ELF Analyzer plugin."""
+
+    def __init__(self, context, parent=None):
+        super().__init__(parent)
+        self.context = context
+        self.setWindowTitle("ELF Analyzer")
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.Window)
+        self.resize(440, 440)
+
+        self.settings = settings.load_settings()
+        self.wfn = None
+        self.path = ""
+        self.grid = None
+        self._molecule = None
+        self._molecule_actors = {}
+        self._tracked_host = False
+        self._worker = None
+        self._slice = None
+        self.opening = False
+
+        self.timer = QTimer(self)
+        self.timer.setInterval(250)
+        self.timer.timeout.connect(self.follow_host)
+
+        self._build_ui()
+
+    def _build_ui(self):
+        layout = QVBoxLayout(self)
+
+        top = QHBoxLayout()
+        self.open_button = QPushButton("Open WFN/WFX File...")
+        self.open_button.setAutoDefault(False)
+        self.open_button.clicked.connect(self.choose_file)
+        top.addWidget(self.open_button)
+        self.file_label = QLabel("No file opened.")
+        self.file_label.setWordWrap(True)
+        top.addWidget(self.file_label, 1)
+        layout.addLayout(top)
+
+        grid_box = QGroupBox("3D Grid Calculation")
+        grid_form = QFormLayout(grid_box)
+        self.spacing_spin = QDoubleSpinBox()
+        self.spacing_spin.setRange(0.05, 0.50)
+        self.spacing_spin.setDecimals(2)
+        self.spacing_spin.setSingleStep(0.02)
+        self.spacing_spin.setValue(self.settings["grid_spacing"])
+        grid_form.addRow("Spacing (bohr):", self.spacing_spin)
+
+        self.margin_spin = QDoubleSpinBox()
+        self.margin_spin.setRange(0.5, 10.0)
+        self.margin_spin.setDecimals(1)
+        self.margin_spin.setSingleStep(0.5)
+        self.margin_spin.setValue(self.settings["grid_margin"])
+        grid_form.addRow("Margin (bohr):", self.margin_spin)
+
+        calc_row = QHBoxLayout()
+        self.calc_button = QPushButton("Calculate ELF Grid")
+        self.calc_button.setAutoDefault(False)
+        self.calc_button.setEnabled(False)
+        self.calc_button.clicked.connect(self.start_calculation)
+        calc_row.addWidget(self.calc_button)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setAutoDefault(False)
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.clicked.connect(self._stop_worker)
+        calc_row.addWidget(self.cancel_button)
+        grid_form.addRow(calc_row)
+        layout.addWidget(grid_box)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setVisible(False)
+        layout.addWidget(self.progress)
+
+        surf_box = QGroupBox("3D Isosurface & Appearance")
+        surf_form = QFormLayout(surf_box)
+
+        self.show_check = QCheckBox("Show ELF isosurface in 3D view")
+        self.show_check.setChecked(self.settings["show_surface"])
+        self.show_check.toggled.connect(
+            lambda on: self.change_settings({"show_surface": on})
+        )
+        surf_form.addRow(self.show_check)
+
+        self.iso_spin = QDoubleSpinBox()
+        self.iso_spin.setRange(0.05, 0.99)
+        self.iso_spin.setDecimals(2)
+        self.iso_spin.setSingleStep(0.05)
+        self.iso_spin.setValue(self.settings["isovalue"])
+        self.iso_spin.valueChanged.connect(
+            lambda v: self.change_settings({"isovalue": v})
+        )
+        surf_form.addRow("ELF isovalue:", self.iso_spin)
+
+        self.color_choice = QComboBox()
+        for key, label in settings.ISOSURFACE_COLORS.items():
+            self.color_choice.addItem(label, key)
+        self.color_choice.setCurrentIndex(
+            max(0, self.color_choice.findData(self.settings["surface_color"]))
+        )
+        self.color_choice.currentIndexChanged.connect(
+            lambda _: self.change_settings(
+                {"surface_color": self.color_choice.currentData()}
+            )
+        )
+        surf_form.addRow("Surface color:", self.color_choice)
+
+        self.opacity_spin = QDoubleSpinBox()
+        self.opacity_spin.setRange(0.05, 1.0)
+        self.opacity_spin.setDecimals(2)
+        self.opacity_spin.setSingleStep(0.05)
+        self.opacity_spin.setValue(self.settings["opacity"])
+        self.opacity_spin.valueChanged.connect(
+            lambda v: self.change_settings({"opacity": v})
+        )
+        surf_form.addRow("Opacity:", self.opacity_spin)
+
+        self.smooth_check = QCheckBox("Smooth isosurface")
+        self.smooth_check.setChecked(self.settings["smooth"])
+        self.smooth_check.toggled.connect(
+            lambda on: self.change_settings({"smooth": on})
+        )
+        surf_form.addRow(self.smooth_check)
+
+        layout.addWidget(surf_box)
+
+        bottom = QHBoxLayout()
+        self.slice_button = QPushButton("2D Plane Slice...")
+        self.slice_button.setAutoDefault(False)
+        self.slice_button.setEnabled(False)
+        self.slice_button.clicked.connect(self.open_slice)
+        bottom.addWidget(self.slice_button)
+        bottom.addStretch(1)
+        layout.addLayout(bottom)
+
+        self.status = QLabel("Open a .wfn or .wfx file to start.")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+    def change_settings(self, patch):
+        self.settings = settings.sanitize({**self.settings, **patch})
+        settings.save_settings(self.settings)
+        if self.grid is not None:
+            self.draw()
+
+    def choose_file(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open Wavefunction File",
+            os.path.dirname(self.path) if self.path else "",
+            "Wavefunction Files (*.wfn *.wfx);;All Files (*)",
+        )
+        if path:
+            self.load_file(path)
+
+    def _prepare_host_for_new_file(self):
+        host = self.context.get_main_window()
+        if host is None:
+            return True
+        if not host.state_manager.check_unsaved_changes():
+            return False
+        self.close_slice()
+        self.clear_overlay()
+        self.opening = True
+        try:
+            host.edit_actions_manager.clear_all(skip_check=True)
+        finally:
+            self.opening = False
+        return True
+
+    def load_file(self, path, expected=None):
+        self._stop_worker()
+        try:
+            wfn = read_wfn(path)
+        except (OSError, WfnError) as exc:
+            QMessageBox.critical(
+                self, "ELF Analyzer", f"Could not read wavefunction:\n{exc}"
+            )
+            return False
+        if expected is None and not self._prepare_host_for_new_file():
+            return False
+        if expected is not None and not same_geometry(build_molecule(wfn), expected):
+            self.status.setText(
+                f"{os.path.basename(path)} does not match the project molecule."
+            )
+            return False
+        self.close_slice()
+        self.clear_overlay()
+        self.wfn = wfn
+        self.path = path
+        self.grid = None
+        self.calc_button.setEnabled(True)
+        self.slice_button.setEnabled(True)
+        shell_kind = "open-shell" if elf.is_open_shell(wfn) else "closed-shell"
+        self.file_label.setText(
+            f"{os.path.basename(path)} ({len(wfn.symbols)} atoms, "
+            f"{wfn.electrons:g} e⁻, {shell_kind})"
+        )
+        self.file_label.setToolTip(path)
+        self.show_molecule(expected)
+        self.status.setText(
+            "Press Calculate ELF Grid for 3D isosurfaces or open 2D Plane Slice."
+        )
+        return True
+
+    def show_molecule(self, present=None):
+        from rdkit import Chem
+
+        self._molecule = build_molecule(self.wfn)
+        shown = present
+        if shown is None:
+            shown = Chem.Mol(self._molecule)
+            self.context.current_molecule = shown
+        else:
+            self.context.draw_molecule_3d(shown)
+        self.note_molecule_actors()
+        self.timer.start()
+        self.context.enter_3d_viewer_mode()
+        self.context.reset_3d_camera()
+
+    def _host_actors(self):
+        plotter = self.context.plotter
+        if plotter is None:
+            return {}
+        return {
+            name: actor
+            for name, actor in plotter.actors.items()
+            if name != _OVERLAY and name not in _HOST_MARKS
+        }
+
+    def note_molecule_actors(self):
+        self._molecule_actors = dict(self._host_actors())
+        self._tracked_host = True
+
+    def host_has_redrawn(self):
+        if not self._tracked_host:
+            return False
+        now = self._host_actors()
+        return set(now) != set(self._molecule_actors) or any(
+            now[k] is not self._molecule_actors[k] for k in now
+        )
+
+    def is_shown(self):
+        current = self.context.current_molecule
+        return (
+            self.wfn is not None
+            and current is not None
+            and same_geometry(self._molecule, current)
+        )
+
+    def follow_host(self):
+        if self.wfn is None:
+            self.timer.stop()
+            return
+        if not self.is_shown():
+            self._stop_worker()
+            self.clear_overlay()
+            self.close_slice()
+            self.wfn = None
+            self.grid = None
+            self.calc_button.setEnabled(False)
+            self.slice_button.setEnabled(False)
+            self.timer.stop()
+            self.status.setText("Another molecule is shown; ELF results cleared.")
+            return
+        if self.host_has_redrawn():
+            self.note_molecule_actors()
+            if self.grid is not None:
+                self.draw()
+
+    def start_calculation(self):
+        if self.wfn is None or self._worker is not None:
+            return
+        spacing = self.spacing_spin.value()
+        margin = self.margin_spin.value()
+        self.settings = settings.sanitize(
+            {**self.settings, "grid_spacing": spacing, "grid_margin": margin}
+        )
+        settings.save_settings(self.settings)
+
+        self.open_button.setEnabled(False)
+        self.calc_button.setEnabled(False)
+        self.cancel_button.setEnabled(True)
+        self.progress.setValue(0)
+        self.progress.setVisible(True)
+        self.status.setText("Calculating ELF grid...")
+
+        worker = _GridWorker(self.wfn, spacing, margin, self)
+        worker.progressed.connect(self._on_progress)
+        worker.finished_grid.connect(self._on_finished)
+        worker.failed.connect(self._on_failed)
+        worker.finished.connect(self._on_worker_done)
+        self._worker = worker
+        worker.start()
+
+    def _on_progress(self, text, frac):
+        self.status.setText(text)
+        self.progress.setValue(round(100 * max(0.0, min(1.0, frac))))
+
+    def _on_finished(self, grid):
+        self.grid = grid
+        nx, ny, nz = grid.shape
+        mode = "open-shell" if grid.open_shell else "closed-shell"
+        self.status.setText(
+            f"Done ({mode}): {nx} × {ny} × {nz} grid ({grid.n_points:,} points, "
+            f"spacing {grid.spacing:.2f} bohr)."
+        )
+        self.draw()
+        self.context.mark_project_modified()
+
+    def _on_failed(self, message):
+        self.status.setText(f"Calculation failed: {message}")
+        QMessageBox.critical(self, "ELF Analyzer", f"Calculation failed:\n{message}")
+
+    def _on_worker_done(self):
+        self._worker = None
+        self.progress.setVisible(False)
+        self.open_button.setEnabled(True)
+        self.calc_button.setEnabled(self.wfn is not None)
+        self.cancel_button.setEnabled(False)
+
+    def _stop_worker(self):
+        worker = self._worker
+        if worker is not None:
+            worker.requestInterruption()
+            worker.wait(5000)
+            self._worker = None
+            self.progress.setVisible(False)
+            self.open_button.setEnabled(True)
+            self.calc_button.setEnabled(self.wfn is not None)
+            self.cancel_button.setEnabled(False)
+
+    def clear_overlay(self):
+        plotter = self.context.plotter
+        if plotter is not None:
+            plotter.remove_actor(_OVERLAY, render=False)
+            plotter.render()
+
+    def draw(self):
+        plotter = self.context.plotter
+        if plotter is None:
+            return
+        plotter.remove_actor(_OVERLAY, render=False)
+        if self.grid is None or not self.settings["show_surface"]:
+            plotter.render()
+            return
+        mesh = elf.isosurface_mesh(
+            self.grid,
+            isovalue=self.settings["isovalue"],
+            smooth=self.settings["smooth"],
+        )
+        if mesh is not None:
+            plotter.add_mesh(
+                mesh,
+                name=_OVERLAY,
+                color=self.settings["surface_color"],
+                opacity=self.settings["opacity"],
+                smooth_shading=True,
+                reset_camera=False,
+                render=False,
+            )
+        plotter.render()
+
+    def open_slice(self):
+        if self.wfn is None:
+            return
+        if self._slice is None:
+            self._slice = SliceWindow(self.settings, self)
+            self._slice.settings_changed.connect(self.change_settings)
+        self._slice.set_wavefunction(self.wfn, self.settings, self.path)
+        self._slice.show()
+        self._slice.raise_()
+        self._slice.activateWindow()
+
+    def close_slice(self):
+        if self._slice is not None:
+            self._slice.close()
+
+    def state_for_project(self):
+        if not self.path or not self.is_shown():
+            return {}
+        return {
+            "wfn": self.path,
+            "options": {
+                k: self.settings[k]
+                for k in (
+                    "grid_spacing",
+                    "grid_margin",
+                    "isovalue",
+                    "surface_color",
+                    "opacity",
+                    "smooth",
+                    "slice_plane_mode",
+                    "slice_offset",
+                    "slice_margin",
+                    "slice_grid_size",
+                    "slice_colormap",
+                )
+            },
+        }
+
+    def restore(self, path, options=None):
+        self._stop_worker()
+        if isinstance(options, dict):
+            self.settings = settings.sanitize({**self.settings, **options})
+            self.spacing_spin.setValue(self.settings["grid_spacing"])
+            self.margin_spin.setValue(self.settings["grid_margin"])
+            self.iso_spin.setValue(self.settings["isovalue"])
+            self.color_choice.setCurrentIndex(
+                max(0, self.color_choice.findData(self.settings["surface_color"]))
+            )
+            self.opacity_spin.setValue(self.settings["opacity"])
+            self.smooth_check.setChecked(self.settings["smooth"])
+        expected = self.context.current_molecule
+        self.load_file(path, expected=expected)
+
+    def closeEvent(self, event):
+        self._stop_worker()
+        self.close_slice()
+        self.timer.stop()
+        self.clear_overlay()
+        super().closeEvent(event)
