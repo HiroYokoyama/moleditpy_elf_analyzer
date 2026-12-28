@@ -263,66 +263,35 @@ def test_natural_orbitals_vacuum_and_empty_isosurface():
     assert elf.isosurface_mesh(empty_grid, isovalue=0.80) is None
 
 
-def test_disk_cache_roundtrip_and_invalidation(tmp_path):
-    """Disk cache roundtrips ElfGrid and invalidates on file/param/version changes."""
-    wfn_copy = tmp_path / "h2o.wfn"
-    with open(os.path.join(FOLDER, "h2o_631gd.wfn"), "rb") as src:
-        wfn_copy.write_bytes(src.read())
-    wfn = read_wfn(str(wfn_copy))
-    cache_dir = str(tmp_path / "cache")
+def test_edf_core_density_does_not_inflate_elf():
+    """EDF core density counts in rho but must not enter the ELF formula.
 
-    spacing, margin = 0.40, 2.0
-    assert (
-        elf.load_cached_grid(str(wfn_copy), spacing, margin, cache_dir=cache_dir)
-        is None
-    )
+    It has no orbitals, so its kinetic energy density is unknown; mixing it
+    into rho/grad rho alone inflated ELF near the core (0.32 -> 0.94 in this
+    setup before the fix).
+    """
+    wfn = load("h2o_631gd.wfn")
+    pts = np.array([wfn.coords[0] + [d, 0.0, 0.0] for d in (0.1, 0.3, 0.5, 1.0)])
+    rho0, elf0 = elf.evaluate_points(wfn, pts)
+    # Synthetic 2-electron EDF core on oxygen.
+    wfn.core_centers = np.array([0])
+    wfn.core_exponents = np.array([5.0])
+    wfn.core_coefficients = np.array([2.0 * (5.0 / np.pi) ** 1.5])
+    rho1, elf1 = elf.evaluate_points(wfn, pts)
+    assert np.all(rho1 > rho0)
+    assert np.allclose(elf1, elf0, rtol=1e-12, atol=1e-12)
 
-    grid = elf.compute_grid(wfn, spacing=spacing, margin=margin)
-    saved = elf.save_cached_grid(str(wfn_copy), grid, margin, cache_dir=cache_dir)
-    assert saved is not None and os.path.isfile(saved)
 
-    loaded = elf.load_cached_grid(str(wfn_copy), spacing, margin, cache_dir=cache_dir)
-    assert loaded is not None
-    assert loaded.spacing == pytest.approx(grid.spacing)
-    assert loaded.open_shell == grid.open_shell
-    assert np.allclose(loaded.origin, grid.origin)
-    assert np.allclose(loaded.rho, grid.rho)
-    assert np.allclose(loaded.elf, grid.elf)
-
-    # Invalidation on spacing, margin, or version mismatch
-    assert (
-        elf.load_cached_grid(str(wfn_copy), 0.35, margin, cache_dir=cache_dir) is None
-    )
-    assert (
-        elf.load_cached_grid(str(wfn_copy), spacing, 3.0, cache_dir=cache_dir) is None
-    )
-    assert (
-        elf.load_cached_grid(
-            str(wfn_copy), spacing, margin, cache_dir=cache_dir, version="9.9.9"
-        )
-        is None
-    )
-
-    # Corrupted cache file returns None cleanly
-    with open(saved, "wb") as handle:
-        handle.write(b"not a valid npz file")
-    assert (
-        elf.load_cached_grid(str(wfn_copy), spacing, margin, cache_dir=cache_dir)
-        is None
-    )
-
-    # Re-save, then modify wfn bytes -> cache miss
-    elf.save_cached_grid(str(wfn_copy), grid, margin, cache_dir=cache_dir)
-    assert (
-        elf.load_cached_grid(str(wfn_copy), spacing, margin, cache_dir=cache_dir)
-        is not None
-    )
-    with open(wfn_copy, "ab") as handle:
-        handle.write(b"\n")
-    assert (
-        elf.load_cached_grid(str(wfn_copy), spacing, margin, cache_dir=cache_dir)
-        is None
-    )
+def test_grid_axes_reject_non_finite():
+    wfn = load("h2o_631gd.wfn")
+    for bad in (float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            elf.grid_axes(wfn, spacing=bad)
+        with pytest.raises(ValueError):
+            elf.grid_axes(wfn, margin=bad)
+        plane = elf.coordinate_plane(wfn.coords, "XY")
+        with pytest.raises(ValueError):
+            elf.plane_axes(wfn.coords, plane, margin=bad)
 
 
 def test_write_cube_gaussian_format(tmp_path):

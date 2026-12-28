@@ -11,12 +11,9 @@ References:
 from __future__ import annotations
 
 import csv
-import hashlib
 import io
-import logging
+import math
 import os
-import tempfile
-import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import combinations
@@ -26,9 +23,6 @@ import numpy as np
 from . import PLUGIN_VERSION
 from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM
 
-_LOG = logging.getLogger(__name__)
-#: Default directory for cached 3D ELF grids.
-CACHE_DIR = os.path.join(os.path.expanduser("~"), ".moleditpy", "elf_analyzer", "cache")
 _ELEMENT_NUMBERS = {sym: idx for idx, sym in enumerate(_ELEMENTS) if idx > 0}
 
 #: Uniform electron gas kinetic energy prefactor (3/10) * (3*pi^2)^(2/3) (closed-shell).
@@ -110,19 +104,11 @@ def is_open_shell(wfn):
     return not bool(np.allclose(alpha_occ, beta_occ, atol=1e-6))
 
 
-def _channel_quantities(phi, first, occ, core_rho=None, core_grad=None):
+def _channel_quantities(phi, first, occ):
     """Compute (rho, |grad rho|^2, G) for one set of orbital occupations."""
     weighted = phi * occ
     rho = (weighted * phi).sum(axis=1)
-    if core_rho is not None:
-        rho = rho + core_rho
-    if core_grad is None:
-        grad_sq = sum((2.0 * (weighted * d).sum(axis=1)) ** 2 for d in first)
-    else:
-        grad_sq = sum(
-            (2.0 * (weighted * d).sum(axis=1) + core_grad[:, axis]) ** 2
-            for axis, d in enumerate(first)
-        )
+    grad_sq = sum((2.0 * (weighted * d).sum(axis=1)) ** 2 for d in first)
     g_kin = 0.5 * sum((d * d) @ occ for d in first)
     return rho, grad_sq, g_kin
 
@@ -133,6 +119,11 @@ def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None):
     Uses the spin-polarized Savin ELF when alpha/beta spin occupations are known
     and distinct, otherwise uses the closed-shell Becke-Edgecombe/Savin formula.
     Points with rho < RHO_CUTOFF (1e-10) are assigned ELF = 0.0.
+
+    The EDF core density of an ECP wavefunction is included in the returned
+    rho but not in ELF: it has no orbitals, so its kinetic energy density is
+    unknown, and mixing it into rho/grad rho alone would inflate ELF near
+    the core. ELF is therefore the valence (orbital) ELF in that case.
     """
     pts = np.asarray(points, dtype=float).reshape(-1, 3)
     n = len(pts)
@@ -154,21 +145,13 @@ def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None):
         end = min(start + chunk, n)
         part = pts[start:end]
         phi, first, _ = wfn._fast_terms(part, False)
-        core_rho, core_grad = (None, None)
-        if has_core:
-            core_rho, core_grad, _ = wfn._core(part)
+        core_rho = wfn._core(part)[0] if has_core else None
 
         elf = np.zeros(len(part), dtype=float)
         if use_open:
             alpha_occ, beta_occ = spin_occ
-            half_rho = 0.5 * core_rho if core_rho is not None else None
-            half_grad = 0.5 * core_grad if core_grad is not None else None
-            rho_a, grad_sq_a, g_a = _channel_quantities(
-                phi, first, alpha_occ, half_rho, half_grad
-            )
-            rho_b, grad_sq_b, g_b = _channel_quantities(
-                phi, first, beta_occ, half_rho, half_grad
-            )
+            rho_a, grad_sq_a, g_a = _channel_quantities(phi, first, alpha_occ)
+            rho_b, grad_sq_b, g_b = _channel_quantities(phi, first, beta_occ)
             rho = rho_a + rho_b
             valid = rho >= RHO_CUTOFF
             if valid.any():
@@ -194,9 +177,7 @@ def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None):
                 chi = d_val / d0
                 elf[valid] = 1.0 / (1.0 + chi * chi)
         else:
-            rho, grad_sq, g_kin = _channel_quantities(
-                phi, first, wfn.occupations, core_rho, core_grad
-            )
+            rho, grad_sq, g_kin = _channel_quantities(phi, first, wfn.occupations)
             valid = rho >= RHO_CUTOFF
             if valid.any():
                 rv = rho[valid]
@@ -205,7 +186,7 @@ def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None):
                 chi = d_val / d0
                 elf[valid] = 1.0 / (1.0 + chi * chi)
 
-        rho_out[start:end] = rho
+        rho_out[start:end] = rho if core_rho is None else rho + core_rho
         elf_out[start:end] = elf
 
     return rho_out, elf_out
@@ -213,9 +194,9 @@ def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None):
 
 def grid_axes(wfn, spacing=0.20, margin=3.0):
     """Cartesian grid axes (x, y, z) in bohr covering *wfn* plus *margin*."""
-    if spacing <= 0:
+    if not math.isfinite(spacing) or spacing <= 0:
         raise ValueError("Grid spacing must be positive.")
-    if margin < 0:
+    if not math.isfinite(margin) or margin < 0:
         raise ValueError("Grid margin must be non-negative.")
     lo = wfn.coords.min(axis=0) - margin
     hi = wfn.coords.max(axis=0) + margin
@@ -374,7 +355,7 @@ def default_plane_atoms(coords, charges):
 
 def plane_axes(coords, plane, margin=3.0, size=120, chosen_atoms=None):
     """Uniform in-plane axes (a1, a2) in bohr covering atoms near *plane* + *margin*."""
-    if margin < 0:
+    if not math.isfinite(margin) or margin < 0:
         raise ValueError("Slice margin must be non-negative.")
     if size < 2:
         raise ValueError("Slice grid size must be at least 2.")
@@ -477,95 +458,6 @@ def slice_to_csv(elf_slice, source_name=""):
                 ]
             )
     return out.getvalue()
-
-
-def cache_key(path, spacing, margin, version=PLUGIN_VERSION):
-    """SHA-256 cache key for *path*, grid *(spacing, margin)*, and *version*."""
-    file_hash = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            file_hash.update(chunk)
-    combined = hashlib.sha256()
-    combined.update(file_hash.digest())
-    combined.update(f"|{float(spacing):.6f}|{float(margin):.6f}|{version}".encode())
-    return combined.hexdigest()
-
-
-def cache_path(key, cache_dir=CACHE_DIR):
-    """Path to the `.npz` cache file for *key* inside *cache_dir*."""
-    return os.path.join(cache_dir, f"{key}.npz")
-
-
-def load_cached_grid(
-    path, spacing, margin, cache_dir=CACHE_DIR, version=PLUGIN_VERSION
-):
-    """Return a cached ElfGrid for *(path, spacing, margin, version)*, or None."""
-    if not path:
-        return None
-    try:
-        key = cache_key(path, spacing, margin, version=version)
-    except OSError:
-        return None
-    target = cache_path(key, cache_dir=cache_dir)
-    if not os.path.isfile(target):
-        return None
-    try:
-        with np.load(target, allow_pickle=False) as data:
-            cached_version = str(data["version"].item())
-            if cached_version != str(version):
-                return None
-            origin = np.array(data["origin"], dtype=float)
-            cached_spacing = float(data["spacing"].item())
-            rho = np.array(data["rho"], dtype=float)
-            elf_arr = np.array(data["elf"], dtype=float)
-            open_shell = bool(data["open_shell"].item())
-        if origin.shape != (3,) or rho.ndim != 3 or rho.shape != elf_arr.shape:
-            return None
-        return ElfGrid(
-            origin=origin,
-            spacing=cached_spacing,
-            rho=rho,
-            elf=elf_arr,
-            open_shell=open_shell,
-            version=cached_version,
-        )
-    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
-        _LOG.warning("ELF Analyzer: ignoring unreadable cache %s: %s", target, exc)
-        return None
-
-
-def save_cached_grid(path, grid, margin, cache_dir=CACHE_DIR, version=PLUGIN_VERSION):
-    """Persist *grid* into *cache_dir* keyed by *(path, grid.spacing, margin, version)*."""
-    if not path:
-        return None
-    try:
-        key = cache_key(path, grid.spacing, margin, version=version)
-        os.makedirs(cache_dir, exist_ok=True)
-        target = cache_path(key, cache_dir=cache_dir)
-        fd, tmp_path = tempfile.mkstemp(prefix=f"{key}.", suffix=".npz", dir=cache_dir)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                np.savez_compressed(
-                    handle,
-                    origin=np.asarray(grid.origin, dtype=float),
-                    spacing=np.float64(grid.spacing),
-                    rho=np.asarray(grid.rho, dtype=float),
-                    elf=np.asarray(grid.elf, dtype=float),
-                    open_shell=np.bool_(grid.open_shell),
-                    version=np.array(str(version)),
-                )
-            os.replace(tmp_path, target)
-        except BaseException:
-            if os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-            raise
-        return target
-    except OSError as exc:
-        _LOG.warning("ELF Analyzer: saving grid cache failed: %s", exc)
-        return None
 
 
 def write_cube(path, wfn, grid):

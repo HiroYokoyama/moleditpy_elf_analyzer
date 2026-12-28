@@ -104,7 +104,6 @@ class FakeContext:
 
 @pytest.fixture
 def context(qapp, tmp_path, monkeypatch):
-    monkeypatch.setattr(plugin.elf, "CACHE_DIR", str(tmp_path / "elf_cache"))
     ctx = FakeContext()
     plugin.initialize(ctx)
     yield ctx
@@ -267,8 +266,8 @@ def test_slice_window_save_image_unsupported_format_handled(
     window.close()
 
 
-def test_gui_disk_cache_and_cube_export(context, qapp, tmp_path, monkeypatch):
-    """start_calculation caches to disk, reloads '(cached)' instantly, and exports .cube."""
+def test_gui_calculate_and_cube_export(context, qapp, tmp_path, monkeypatch):
+    """start_calculation computes (no disk cache) and exports .cube."""
     context.menus["Extensions/ELF Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
@@ -284,12 +283,13 @@ def test_gui_disk_cache_and_cube_export(context, qapp, tmp_path, monkeypatch):
     assert window.cube_button.isEnabled()
     assert "(cached)" not in window.status.text()
 
-    # Second calculation with identical parameters loads from disk cache synchronously
+    # No disk cache: a second calculation runs the worker again.
     window.grid = None
     window.start_calculation()
-    assert window._worker is None
+    assert window._worker is not None
+    assert window._worker.wait(30000)
+    qapp.processEvents()
     assert window.grid is not None
-    assert "(cached)" in window.status.text()
 
     # Export Cube...
     cube_file = str(tmp_path / "exported.cube")

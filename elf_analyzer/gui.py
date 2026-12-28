@@ -140,8 +140,6 @@ class ElfDialog(QDialog):
         self._worker = None
         self._calc_id = 0
         self._slice = None
-        self._cache_dir = elf.CACHE_DIR
-        self._pending_margin = self.settings["grid_margin"]
         self.opening = False
 
         self.timer = QTimer(self)
@@ -416,23 +414,6 @@ class ElfDialog(QDialog):
         )
         settings.save_settings(self.settings)
 
-        cached = elf.load_cached_grid(
-            self.path, spacing, margin, cache_dir=self._cache_dir
-        )
-        if cached is not None:
-            self.grid = cached
-            self.cube_button.setEnabled(True)
-            nx, ny, nz = cached.shape
-            mode = "open-shell" if cached.open_shell else "closed-shell"
-            self.status.setText(
-                f"Done ({mode}) (cached): {nx} × {ny} × {nz} grid "
-                f"({cached.n_points:,} points, spacing {cached.spacing:.2f} bohr)."
-            )
-            self.draw()
-            self.context.mark_project_modified()
-            return
-
-        self._pending_margin = margin
         self.open_button.setEnabled(False)
         self.calc_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
@@ -466,10 +447,6 @@ class ElfDialog(QDialog):
             return
         self.grid = grid
         self.cube_button.setEnabled(True)
-        if self.path:
-            elf.save_cached_grid(
-                self.path, grid, self._pending_margin, cache_dir=self._cache_dir
-            )
         nx, ny, nz = grid.shape
         mode = "open-shell" if grid.open_shell else "closed-shell"
         self.status.setText(
