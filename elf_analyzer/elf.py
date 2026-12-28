@@ -11,8 +11,12 @@ References:
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
+import logging
 import os
+import tempfile
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import combinations
@@ -20,7 +24,12 @@ from itertools import combinations
 import numpy as np
 
 from . import PLUGIN_VERSION
-from .wavefunction import BOHR_TO_ANGSTROM
+from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM
+
+_LOG = logging.getLogger(__name__)
+#: Default directory for cached 3D ELF grids.
+CACHE_DIR = os.path.join(os.path.expanduser("~"), ".moleditpy", "elf_analyzer", "cache")
+_ELEMENT_NUMBERS = {sym: idx for idx, sym in enumerate(_ELEMENTS) if idx > 0}
 
 #: Uniform electron gas kinetic energy prefactor (3/10) * (3*pi^2)^(2/3) (closed-shell).
 C_F_CLOSED = 0.3 * (3.0 * np.pi**2) ** (2.0 / 3.0)
@@ -468,3 +477,128 @@ def slice_to_csv(elf_slice, source_name=""):
                 ]
             )
     return out.getvalue()
+
+
+def cache_key(path, spacing, margin, version=PLUGIN_VERSION):
+    """SHA-256 cache key for *path*, grid *(spacing, margin)*, and *version*."""
+    file_hash = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            file_hash.update(chunk)
+    combined = hashlib.sha256()
+    combined.update(file_hash.digest())
+    combined.update(f"|{float(spacing):.6f}|{float(margin):.6f}|{version}".encode())
+    return combined.hexdigest()
+
+
+def cache_path(key, cache_dir=CACHE_DIR):
+    """Path to the `.npz` cache file for *key* inside *cache_dir*."""
+    return os.path.join(cache_dir, f"{key}.npz")
+
+
+def load_cached_grid(
+    path, spacing, margin, cache_dir=CACHE_DIR, version=PLUGIN_VERSION
+):
+    """Return a cached ElfGrid for *(path, spacing, margin, version)*, or None."""
+    if not path:
+        return None
+    try:
+        key = cache_key(path, spacing, margin, version=version)
+    except OSError:
+        return None
+    target = cache_path(key, cache_dir=cache_dir)
+    if not os.path.isfile(target):
+        return None
+    try:
+        with np.load(target, allow_pickle=False) as data:
+            cached_version = str(data["version"].item())
+            if cached_version != str(version):
+                return None
+            origin = np.array(data["origin"], dtype=float)
+            cached_spacing = float(data["spacing"].item())
+            rho = np.array(data["rho"], dtype=float)
+            elf_arr = np.array(data["elf"], dtype=float)
+            open_shell = bool(data["open_shell"].item())
+        if origin.shape != (3,) or rho.ndim != 3 or rho.shape != elf_arr.shape:
+            return None
+        return ElfGrid(
+            origin=origin,
+            spacing=cached_spacing,
+            rho=rho,
+            elf=elf_arr,
+            open_shell=open_shell,
+            version=cached_version,
+        )
+    except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
+        _LOG.warning("ELF Analyzer: ignoring unreadable cache %s: %s", target, exc)
+        return None
+
+
+def save_cached_grid(path, grid, margin, cache_dir=CACHE_DIR, version=PLUGIN_VERSION):
+    """Persist *grid* into *cache_dir* keyed by *(path, grid.spacing, margin, version)*."""
+    if not path:
+        return None
+    try:
+        key = cache_key(path, grid.spacing, margin, version=version)
+        os.makedirs(cache_dir, exist_ok=True)
+        target = cache_path(key, cache_dir=cache_dir)
+        fd, tmp_path = tempfile.mkstemp(prefix=f"{key}.", suffix=".npz", dir=cache_dir)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                np.savez_compressed(
+                    handle,
+                    origin=np.asarray(grid.origin, dtype=float),
+                    spacing=np.float64(grid.spacing),
+                    rho=np.asarray(grid.rho, dtype=float),
+                    elf=np.asarray(grid.elf, dtype=float),
+                    open_shell=np.bool_(grid.open_shell),
+                    version=np.array(str(version)),
+                )
+            os.replace(tmp_path, target)
+        except BaseException:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
+        return target
+    except OSError as exc:
+        _LOG.warning("ELF Analyzer: saving grid cache failed: %s", exc)
+        return None
+
+
+def write_cube(path, wfn, grid):
+    """Write *grid* ELF values and *wfn* geometry in standard Gaussian .cube format."""
+    nx, ny, nz = grid.shape
+    origin = np.asarray(grid.origin, dtype=float)
+    spacing = float(grid.spacing)
+    coords = np.asarray(wfn.coords, dtype=float)
+    charges = np.asarray(wfn.charges, dtype=float)
+    n_atoms = len(wfn.symbols)
+
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        title = (wfn.title or "").replace("\r", " ").replace("\n", " ").strip()
+        handle.write(
+            f"ELF Analyzer v{PLUGIN_VERSION}" + (f" - {title}" if title else "") + "\n"
+        )
+        handle.write("Electron Localization Function (ELF) 3D grid (atomic units)\n")
+        handle.write(
+            f"{n_atoms:5d}{origin[0]:12.6f}{origin[1]:12.6f}{origin[2]:12.6f}\n"
+        )
+        handle.write(f"{nx:5d}{spacing:12.6f}{0.0:12.6f}{0.0:12.6f}\n")
+        handle.write(f"{ny:5d}{0.0:12.6f}{spacing:12.6f}{0.0:12.6f}\n")
+        handle.write(f"{nz:5d}{0.0:12.6f}{0.0:12.6f}{spacing:12.6f}\n")
+        for sym, charge, (x, y, z) in zip(wfn.symbols, charges, coords):
+            atomic_num = _ELEMENT_NUMBERS.get(sym, round(float(charge)))
+            handle.write(
+                f"{atomic_num:5d}{float(charge):12.6f}{x:12.6f}{y:12.6f}{z:12.6f}\n"
+            )
+        elf_vals = np.asarray(grid.elf, dtype=float)
+        for ix in range(nx):
+            for iy in range(ny):
+                row = elf_vals[ix, iy]
+                handle.writelines(
+                    "".join(f"{val:13.5E}" for val in row[start : start + 6]) + "\n"
+                    for start in range(0, nz, 6)
+                )

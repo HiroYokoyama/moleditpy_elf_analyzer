@@ -103,7 +103,8 @@ class FakeContext:
 
 
 @pytest.fixture
-def context(qapp):
+def context(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(plugin.elf, "CACHE_DIR", str(tmp_path / "elf_cache"))
     ctx = FakeContext()
     plugin.initialize(ctx)
     yield ctx
@@ -263,4 +264,40 @@ def test_slice_window_save_image_unsupported_format_handled(
     )
     window._slice.save_image()
     assert len(errors) == 1
+    window.close()
+
+
+def test_gui_disk_cache_and_cube_export(context, qapp, tmp_path, monkeypatch):
+    """start_calculation caches to disk, reloads '(cached)' instantly, and exports .cube."""
+    context.menus["Extensions/ELF Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
+    assert not window.cube_button.isEnabled()
+
+    window.spacing_spin.setValue(0.45)
+    window.margin_spin.setValue(1.5)
+    window.start_calculation()
+    assert window._worker is not None
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    assert window.grid is not None
+    assert window.cube_button.isEnabled()
+    assert "(cached)" not in window.status.text()
+
+    # Second calculation with identical parameters loads from disk cache synchronously
+    window.grid = None
+    window.start_calculation()
+    assert window._worker is None
+    assert window.grid is not None
+    assert "(cached)" in window.status.text()
+
+    # Export Cube...
+    cube_file = str(tmp_path / "exported.cube")
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog, "getSaveFileName", lambda *a, **k: (cube_file, "")
+    )
+    window.export_cube()
+    assert os.path.isfile(cube_file)
+    with open(cube_file, encoding="utf-8") as handle:
+        assert "ELF Analyzer" in handle.readline()
     window.close()

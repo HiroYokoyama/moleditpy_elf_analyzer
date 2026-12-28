@@ -261,3 +261,104 @@ def test_natural_orbitals_vacuum_and_empty_isosurface():
         elf=np.zeros((4, 4, 4)),
     )
     assert elf.isosurface_mesh(empty_grid, isovalue=0.80) is None
+
+
+def test_disk_cache_roundtrip_and_invalidation(tmp_path):
+    """Disk cache roundtrips ElfGrid and invalidates on file/param/version changes."""
+    wfn_copy = tmp_path / "h2o.wfn"
+    with open(os.path.join(FOLDER, "h2o_631gd.wfn"), "rb") as src:
+        wfn_copy.write_bytes(src.read())
+    wfn = read_wfn(str(wfn_copy))
+    cache_dir = str(tmp_path / "cache")
+
+    spacing, margin = 0.40, 2.0
+    assert (
+        elf.load_cached_grid(str(wfn_copy), spacing, margin, cache_dir=cache_dir)
+        is None
+    )
+
+    grid = elf.compute_grid(wfn, spacing=spacing, margin=margin)
+    saved = elf.save_cached_grid(str(wfn_copy), grid, margin, cache_dir=cache_dir)
+    assert saved is not None and os.path.isfile(saved)
+
+    loaded = elf.load_cached_grid(str(wfn_copy), spacing, margin, cache_dir=cache_dir)
+    assert loaded is not None
+    assert loaded.spacing == pytest.approx(grid.spacing)
+    assert loaded.open_shell == grid.open_shell
+    assert np.allclose(loaded.origin, grid.origin)
+    assert np.allclose(loaded.rho, grid.rho)
+    assert np.allclose(loaded.elf, grid.elf)
+
+    # Invalidation on spacing, margin, or version mismatch
+    assert (
+        elf.load_cached_grid(str(wfn_copy), 0.35, margin, cache_dir=cache_dir) is None
+    )
+    assert (
+        elf.load_cached_grid(str(wfn_copy), spacing, 3.0, cache_dir=cache_dir) is None
+    )
+    assert (
+        elf.load_cached_grid(
+            str(wfn_copy), spacing, margin, cache_dir=cache_dir, version="9.9.9"
+        )
+        is None
+    )
+
+    # Corrupted cache file returns None cleanly
+    with open(saved, "wb") as handle:
+        handle.write(b"not a valid npz file")
+    assert (
+        elf.load_cached_grid(str(wfn_copy), spacing, margin, cache_dir=cache_dir)
+        is None
+    )
+
+    # Re-save, then modify wfn bytes -> cache miss
+    elf.save_cached_grid(str(wfn_copy), grid, margin, cache_dir=cache_dir)
+    assert (
+        elf.load_cached_grid(str(wfn_copy), spacing, margin, cache_dir=cache_dir)
+        is not None
+    )
+    with open(wfn_copy, "ab") as handle:
+        handle.write(b"\n")
+    assert (
+        elf.load_cached_grid(str(wfn_copy), spacing, margin, cache_dir=cache_dir)
+        is None
+    )
+
+
+def test_write_cube_gaussian_format(tmp_path):
+    """write_cube outputs valid Gaussian .cube format (Bohr, 6 values/line)."""
+    wfn = load("h2o_631gd.wfn")
+    grid = elf.compute_grid(wfn, spacing=0.50, margin=1.5)
+    cube_path = tmp_path / "h2o_elf.cube"
+    elf.write_cube(str(cube_path), wfn, grid)
+
+    lines = cube_path.read_text(encoding="utf-8").splitlines()
+    assert lines[0].startswith("ELF Analyzer v")
+    assert "ELF" in lines[1]
+
+    header_atoms = lines[2].split()
+    assert int(header_atoms[0]) == len(wfn.symbols)
+    assert [float(v) for v in header_atoms[1:4]] == pytest.approx(
+        grid.origin.tolist(), abs=1e-5
+    )
+
+    nx, ny, nz = grid.shape
+    vx = lines[3].split()
+    vy = lines[4].split()
+    vz = lines[5].split()
+    assert int(vx[0]) == nx and float(vx[1]) == pytest.approx(grid.spacing, abs=1e-5)
+    assert int(vy[0]) == ny and float(vy[2]) == pytest.approx(grid.spacing, abs=1e-5)
+    assert int(vz[0]) == nz and float(vz[3]) == pytest.approx(grid.spacing, abs=1e-5)
+
+    atom_lines = lines[6 : 6 + len(wfn.symbols)]
+    assert int(atom_lines[0].split()[0]) == 8  # Oxygen
+    assert int(atom_lines[1].split()[0]) == 1  # Hydrogen
+    assert [float(v) for v in atom_lines[0].split()[2:5]] == pytest.approx(
+        wfn.coords[0].tolist(), abs=1e-5
+    )
+
+    data_lines = lines[6 + len(wfn.symbols) :]
+    assert all(1 <= len(line.split()) <= 6 for line in data_lines)
+    values = [float(tok) for line in data_lines for tok in line.split()]
+    assert len(values) == grid.n_points
+    assert np.allclose(np.array(values).reshape(grid.shape), grid.elf, atol=1e-5)
