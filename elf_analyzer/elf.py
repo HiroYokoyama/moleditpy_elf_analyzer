@@ -308,10 +308,20 @@ def _sine(a, b, c):
 def plane_through(a, b, c, offset=0.0):
     """Plane through three 3D points (bohr), shifted by *offset* along its normal."""
     a, b, c = (np.asarray(x, dtype=float) for x in (a, b, c))
-    first = next((d for d in (b - a, c - a) if np.linalg.norm(d) > 1e-6), None)
-    axis1 = np.eye(3)[0] if first is None else first / np.linalg.norm(first)
-    arbitrary = _sine(a, b, c) < _COLLINEAR
-    second = np.eye(3)[int(np.abs(axis1).argmin())] if arbitrary else c - a
+    ab = b - a
+    ac = c - a
+    ab_norm = float(np.linalg.norm(ab))
+    ac_norm = float(np.linalg.norm(ac))
+    if ab_norm > 1e-6:
+        axis1 = ab / ab_norm
+        arbitrary = ac_norm <= 1e-6 or _sine(a, b, c) < _COLLINEAR
+    elif ac_norm > 1e-6:
+        axis1 = ac / ac_norm
+        arbitrary = True
+    else:
+        axis1 = np.eye(3)[0]
+        arbitrary = True
+    second = np.eye(3)[int(np.abs(axis1).argmin())] if arbitrary else ac
     axis2 = second - (second @ axis1) * axis1
     axis2 /= np.linalg.norm(axis2)
     plane = Plane(a, axis1, axis2, arbitrary)
@@ -344,9 +354,10 @@ def coordinate_plane(coords, plane_name="XY", offset=0.0):
 
 def default_plane_atoms(coords, charges):
     """Pick three non-collinear atom indices (heavy atoms first), padded if < 3."""
+    pts = np.asarray(coords, dtype=float)
     order = [int(k) for k in np.argsort(np.asarray(charges) <= 1, kind="stable")]
     for triple in combinations(order[:12], 3):
-        if _sine(*coords[list(triple)]) >= _COLLINEAR:
+        if _sine(*pts[list(triple)]) >= _COLLINEAR:
             return triple
     atoms = list(order[:3])
     return tuple(atoms + atoms[-1:] * (3 - len(atoms)))

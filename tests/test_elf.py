@@ -198,3 +198,66 @@ def test_settings_sanitize(tmp_path):
     p = tmp_path / "settings.json"
     settings.save_settings(clean, path=str(p))
     assert settings.load_settings(path=str(p)) == clean
+
+
+def test_settings_sanitize_rejects_nan_and_inf():
+    """Non-finite floats for int- or float-bounded settings must fall back to defaults."""
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        clean = settings.sanitize(
+            {
+                "grid_spacing": bad_val,
+                "slice_grid_size": bad_val,
+                "slice_dpi": bad_val,
+            }
+        )
+        assert clean["grid_spacing"] == settings.DEFAULTS["grid_spacing"]
+        assert clean["slice_grid_size"] == settings.DEFAULTS["slice_grid_size"]
+        assert clean["slice_dpi"] == settings.DEFAULTS["slice_dpi"]
+
+
+def test_plane_through_degenerate_and_collinear_cases():
+    """Near-coincident, coincident, and collinear points produce orthonormal finite planes."""
+    cases = [
+        ([0.0, 0.0, 0.0], [1e-7, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1e-7, 1e-7, 0.0]),
+        ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+        ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]),
+    ]
+    for a, b, c in cases:
+        plane = elf.plane_through(a, b, c, offset=0.5)
+        assert plane.arbitrary
+        assert np.all(np.isfinite(plane.axis1))
+        assert np.all(np.isfinite(plane.axis2))
+        assert np.all(np.isfinite(plane.origin))
+        assert np.linalg.norm(plane.axis1) == pytest.approx(1.0)
+        assert np.linalg.norm(plane.axis2) == pytest.approx(1.0)
+        assert float(plane.axis1 @ plane.axis2) == pytest.approx(0.0, abs=1e-12)
+
+
+def test_natural_orbitals_vacuum_and_empty_isosurface():
+    """Natural orbitals (spin_occupations=None), pure vacuum, and empty isosurface."""
+    wfn = load("h2o_631gd.wfn")
+    # Simulate natural orbitals with fractional occupations so spin_occupations() is None
+    wfn.occupations = wfn.occupations.copy()
+    wfn.occupations[0] = 1.98
+    wfn.occupations[1] = 1.97
+    assert wfn.spin_occupations() is None
+    assert not elf.is_open_shell(wfn)
+
+    with pytest.raises(ValueError, match="Spin occupations"):
+        elf.evaluate_points(wfn, [[0.0, 0.0, 0.0]], spin_polarized=True)
+
+    # Pure vacuum chunk (all points far from nuclei)
+    rho, vals = elf.evaluate_points(wfn, [[60.0, 60.0, 60.0], [70.0, 70.0, 70.0]])
+    assert np.all(rho < elf.RHO_CUTOFF)
+    assert np.all(vals == 0.0)
+
+    # Empty isosurface returns None cleanly
+    pytest.importorskip("pyvista")
+    empty_grid = elf.ElfGrid(
+        origin=np.zeros(3),
+        spacing=0.5,
+        rho=np.zeros((4, 4, 4)),
+        elf=np.zeros((4, 4, 4)),
+    )
+    assert elf.isosurface_mesh(empty_grid, isovalue=0.80) is None
