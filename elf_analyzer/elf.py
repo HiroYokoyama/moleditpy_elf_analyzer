@@ -118,7 +118,8 @@ def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None):
 
     Uses the spin-polarized Savin ELF when alpha/beta spin occupations are known
     and distinct, otherwise uses the closed-shell Becke-Edgecombe/Savin formula.
-    Points with rho < RHO_CUTOFF (1e-10) are assigned ELF = 0.0.
+    Points where the valence (orbital) rho < RHO_CUTOFF (1e-10) are assigned
+    ELF = 0.0, even if the EDF core density there is larger.
 
     The EDF core density of an ECP wavefunction is included in the returned
     rho but not in ELF: it has no orbitals, so its kinetic energy density is

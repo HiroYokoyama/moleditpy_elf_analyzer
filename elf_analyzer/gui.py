@@ -325,14 +325,23 @@ class ElfDialog(QDialog):
         self.slice_button.setEnabled(True)
         self.cube_button.setEnabled(False)
         shell_kind = "open-shell" if elf.is_open_shell(wfn) else "closed-shell"
+        core_note = (
+            ", valence ELF (EDF core excluded)" if len(wfn.core_centers) else ""
+        )
         self.file_label.setText(
             f"{os.path.basename(path)} ({len(wfn.symbols)} atoms, "
-            f"{wfn.electrons:g} e⁻, {shell_kind})"
+            f"{wfn.electrons:g} e⁻, {shell_kind}{core_note})"
         )
         self.file_label.setToolTip(path)
         self.show_molecule(expected)
         self.status.setText(
             "Press Calculate ELF Grid for 3D isosurfaces or open 2D Plane Slice."
+            + (
+                " This file has an EDF core, so ELF is the valence ELF"
+                " (EDF core excluded)."
+                if len(wfn.core_centers)
+                else ""
+            )
         )
         return True
 
@@ -449,9 +458,14 @@ class ElfDialog(QDialog):
         self.cube_button.setEnabled(True)
         nx, ny, nz = grid.shape
         mode = "open-shell" if grid.open_shell else "closed-shell"
+        core_note = (
+            " Valence ELF (EDF core excluded)."
+            if self.wfn is not None and len(self.wfn.core_centers)
+            else ""
+        )
         self.status.setText(
             f"Done ({mode}): {nx} × {ny} × {nz} grid ({grid.n_points:,} points, "
-            f"spacing {grid.spacing:.2f} bohr)."
+            f"spacing {grid.spacing:.2f} bohr).{core_note}"
         )
         self.draw()
         self.context.mark_project_modified()

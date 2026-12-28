@@ -301,3 +301,32 @@ def test_gui_calculate_and_cube_export(context, qapp, tmp_path, monkeypatch):
     with open(cube_file, encoding="utf-8") as handle:
         assert "ELF Analyzer" in handle.readline()
     window.close()
+
+
+def test_edf_core_file_is_labelled_valence_elf(context, qapp, monkeypatch):
+    """An EDF-core (ECP) file must say ELF excludes the core; others must not."""
+    import numpy as np
+
+    from elf_analyzer import gui
+
+    context.menus["Extensions/ELF Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    path = os.path.join(FOLDER, "h2o_631gd.wfn")
+    assert window.load_file(path)
+    assert "valence ELF" not in window.file_label.text()
+    assert "valence ELF" not in window.status.text()
+
+    real_read = gui.read_wfn
+
+    def read_with_core(p):
+        wfn = real_read(p)
+        wfn.core_centers = np.array([0])
+        wfn.core_exponents = np.array([5.0])
+        wfn.core_coefficients = np.array([2.0 * (5.0 / np.pi) ** 1.5])
+        return wfn
+
+    monkeypatch.setattr(gui, "read_wfn", read_with_core)
+    assert window.load_file(path)
+    assert "valence ELF (EDF core excluded)" in window.file_label.text()
+    assert "valence ELF" in window.status.text()
+    window.close()
