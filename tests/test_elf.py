@@ -443,14 +443,32 @@ def test_numerical_regression_points_and_full_grid():
         assert np.allclose(rho, exp_rho, rtol=1e-7, atol=1e-9), fname
         assert np.allclose(val, exp_elf, rtol=1e-7, atol=1e-9), fname
 
-    # Full 3D grid regression on closed-shell H2O and open-shell CH2 triplet
+    # Full 3D grid regression on H2O, open-shell CH2 triplet, benzene, and ECP+EDF HI
     grid_cases = [
-        ("h2o_631gd.wfn", (10, 18, 13), 54.65059362, 0.54472197, 0.99936150, 631),
-        ("ch2_triplet.wfn", (10, 21, 12), 79.49793874, 0.73578545, 0.99993153, 1304),
+        ("h2o_631gd.wfn", 0.35, (10, 18, 13), 54.65059362, 0.54472197, 0.99936150, 631),
+        (
+            "ch2_triplet.wfn",
+            0.35,
+            (10, 21, 12),
+            79.49793874,
+            0.73578545,
+            0.99993153,
+            1304,
+        ),
+        ("benzene.wfn", 0.45, (29, 26, 8), 278.89857492, 0.50739645, 0.99994733, 1721),
+        (
+            "gaussian_hi_lanl2dz.wfx",
+            0.35,
+            (10, 10, 19),
+            62.98827601,
+            0.77321806,
+            0.99997481,
+            1122,
+        ),
     ]
-    for fname, exp_shape, exp_int, exp_mean, exp_max, exp_gt08 in grid_cases:
+    for fname, sp, exp_shape, exp_int, exp_mean, exp_max, exp_gt08 in grid_cases:
         wfn = load(fname)
-        grid = elf.compute_grid(wfn, spacing=0.35, margin=1.5)
+        grid = elf.compute_grid(wfn, spacing=sp, margin=1.5)
         assert grid is not None
         assert grid.shape == exp_shape, fname
         dv = grid.spacing**3
