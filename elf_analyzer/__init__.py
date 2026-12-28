@@ -5,7 +5,7 @@ import ntpath
 import os
 
 PLUGIN_NAME = "ELF Analyzer"
-PLUGIN_VERSION = "0.0.1"
+PLUGIN_VERSION = "0.0.2"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Electron localization function (ELF) analysis of wavefunction files (.wfn, .wfx): "
