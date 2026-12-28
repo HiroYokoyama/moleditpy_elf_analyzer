@@ -112,7 +112,7 @@ def context(qapp, tmp_path, monkeypatch):
 
 
 def test_open_calculate_slice_and_project_roundtrip(context, qapp):
-    context.menus["Extensions/ELF Analyzer..."]()
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
     assert context.draw_calls == 1
@@ -158,7 +158,7 @@ def test_open_calculate_slice_and_project_roundtrip(context, qapp):
 
 
 def test_open_shell_label_in_gui(context, qapp):
-    context.menus["Extensions/ELF Analyzer..."]()
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert window.load_file(os.path.join(FOLDER, "ch2_triplet.wfn"))
     assert "open-shell" in window.file_label.text()
@@ -167,7 +167,7 @@ def test_open_shell_label_in_gui(context, qapp):
 
 def test_stale_worker_signals_ignored_after_stop(context, qapp, monkeypatch):
     """Queued signals from a cancelled worker must not mutate state or redraw."""
-    context.menus["Extensions/ELF Analyzer..."]()
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
 
@@ -196,7 +196,7 @@ def test_stale_worker_signals_ignored_after_stop(context, qapp, monkeypatch):
 
 def test_zero_actor_host_tracking_and_redraw(context, qapp):
     """Host tracking works even when the plotter starts with 0 actors."""
-    context.menus["Extensions/ELF Analyzer..."]()
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
 
@@ -216,7 +216,7 @@ def test_restore_blocks_signals_and_preserves_settings_on_mismatch(
     context, qapp, monkeypatch
 ):
     """restore() stops workers, rejects mismatched files cleanly, and applies valid options."""
-    context.menus["Extensions/ELF Analyzer..."]()
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
 
@@ -247,7 +247,7 @@ def test_slice_window_save_image_unsupported_format_handled(
     context, qapp, tmp_path, monkeypatch
 ):
     """Unsupported image extension shows a critical dialog instead of crashing."""
-    context.menus["Extensions/ELF Analyzer..."]()
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
     window.open_slice()
@@ -268,7 +268,7 @@ def test_slice_window_save_image_unsupported_format_handled(
 
 def test_gui_calculate_and_cube_export(context, qapp, tmp_path, monkeypatch):
     """start_calculation computes (no disk cache) and exports .cube."""
-    context.menus["Extensions/ELF Analyzer..."]()
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
     assert not window.cube_button.isEnabled()
@@ -309,7 +309,7 @@ def test_edf_core_file_is_labelled_valence_elf(context, qapp, monkeypatch):
 
     from elf_analyzer import gui
 
-    context.menus["Extensions/ELF Analyzer..."]()
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     path = os.path.join(FOLDER, "h2o_631gd.wfn")
     assert window.load_file(path)

@@ -31,7 +31,7 @@ and is not a localization result for the core electrons.
 ## Usage
 
 1. Generate a `.wfn` or `.wfx` file (e.g. `orca_2aim name` for ORCA, `Output=WFN`/`Output=WFX` for Gaussian).
-2. Choose **Extensions ▸ ELF Analyzer...** in MoleditPy.
+2. Choose **Analysis ▸ Wavefunction ▸ ELF Analyzer...** in MoleditPy.
 3. Click **Open WFN/WFX File...**, adjust grid spacing/margin if desired, and click **Calculate ELF Grid**.
 4. Adjust the ELF isovalue (default `0.80`), color, opacity, and smoothing interactively without recomputing the grid, or open **2D Plane Slice...** to inspect and export PNG/PDF/SVG/CSV contour maps through 3 atoms or XY/XZ/YZ planes.
 
