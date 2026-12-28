@@ -11,7 +11,7 @@ triplet CH₂, benzene, and HeH⁺) made with ORCA 6.1.1:
 
 `test_fixture_privacy.py` checks that they name no user, machine or path.
 
-The automated tests verify the exact analytical limit ($\mathrm{ELF} = 1$ everywhere for
+The automated tests verify the exact analytical limit (ELF = 1 everywhere for
 the two-electron closed-shell `heh_sto.wfn`), equivalence of closed-shell and
 spin-polarized formulas for closed-shell wavefunctions, and open-shell spin-polarized ELF
 for `ch2_triplet.wfn`. None of them needs or contains output of Multiwfn.
@@ -33,7 +33,7 @@ it.
 | Triplet CH₂, UHF/6-31G(d) | `(0.5, 0.5, 0.2)` | 0.17571550 | 0.17571204 | 3.5 × 10⁻⁶ |
 
 The differences of ~10⁻⁵ to 2 × 10⁻⁴ come from the small regularization constant
-(`ELF_add = 10⁻⁵`) that Multiwfn adds to $D(\mathbf{r})$ by default; this plugin evaluates
+(`ELF_add = 10⁻⁵`) that Multiwfn adds to D(r) by default; this plugin evaluates
 the unmodified Becke–Edgecombe / Savin formula.
 
 Multiwfn asks to be cited wherever it is used:

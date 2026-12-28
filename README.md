@@ -11,13 +11,13 @@
 Electron localization function (ELF) analysis plugin for [MoleditPy](https://github.com/HiroYokoyama/python_molecular_editor).
 
 Reads wavefunction files (`.wfn` / `.wfx` from ORCA, Gaussian, etc.), evaluates the
-Becke–Edgecombe / Savin electron localization function $\mathrm{ELF}(\mathbf{r}) \in [0, 1]$
+Becke–Edgecombe / Savin electron localization function ELF(r) ∈ [0, 1]
 for both closed-shell and open-shell (spin-polarized) systems, renders 3D ELF isosurfaces
 in the 3D viewer, and plots interactive 2D color-filled contour maps on arbitrary planes.
 
 ## Screenshots
 
-| 3D ELF Isosurface ($\mathrm{H_2O}$, $\mathrm{ELF} = 0.82$) | 2D ELF Contour Map (Benzene molecular plane) |
+| 3D ELF Isosurface (H₂O, ELF = 0.82) | 2D ELF Contour Map (Benzene molecular plane) |
 | :---: | :---: |
 | ![3D ELF Isosurface](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_elf_analyzer/main/img/elf_3d.png) | ![2D ELF Contour Map](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_elf_analyzer/main/img/elf_2d.png) |
 
