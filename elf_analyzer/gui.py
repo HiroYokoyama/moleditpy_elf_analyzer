@@ -303,7 +303,15 @@ class ElfDialog(QDialog):
     def load_file(self, path, expected=None):
         self._stop_worker()
         try:
-            wfn = read_wfn(path)
+            wfn = elf.validate_wavefunction(read_wfn(path))
+        except IndexError:
+            QMessageBox.critical(
+                self,
+                "ELF Analyzer",
+                "Could not read wavefunction:\n"
+                "The file has functions beyond g, which are not supported.",
+            )
+            return False
         except (OSError, WfnError) as exc:
             QMessageBox.critical(
                 self, "ELF Analyzer", f"Could not read wavefunction:\n{exc}"
@@ -330,7 +338,7 @@ class ElfDialog(QDialog):
         )
         self.file_label.setText(
             f"{os.path.basename(path)} ({len(wfn.symbols)} atoms, "
-            f"{wfn.electrons:g} e⁻, {shell_kind}{core_note})"
+            f"{wfn.all_electrons:g} e⁻, {shell_kind}{core_note})"
         )
         self.file_label.setToolTip(path)
         self.show_molecule(expected)
@@ -399,7 +407,11 @@ class ElfDialog(QDialog):
             self.clear_overlay()
             self.close_slice()
             self.wfn = None
+            self.path = ""
             self.grid = None
+            self._molecule = None
+            self.file_label.setText("No file opened.")
+            self.file_label.setToolTip("")
             self._tracked_host = False
             self._molecule_actors = {}
             self.calc_button.setEnabled(False)

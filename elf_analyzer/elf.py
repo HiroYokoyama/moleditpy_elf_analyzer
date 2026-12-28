@@ -21,7 +21,7 @@ from itertools import combinations
 import numpy as np
 
 from . import PLUGIN_VERSION
-from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM
+from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM, WfnError
 
 _ELEMENT_NUMBERS = {sym: idx for idx, sym in enumerate(_ELEMENTS) if idx > 0}
 
@@ -36,6 +36,53 @@ _IN_PLANE = 1.0  # bohr; atoms within this distance are included in auto slice l
 _COLLINEAR = 0.02
 _CHUNK = 4096
 _THREADS = min(4, max(1, os.cpu_count() or 1))
+#: Upper bound on 3D grid points. The grid retains two float64 arrays
+#: (rho, elf) = 16 bytes/point, so 32M points retain ~512 MB; slab
+#: futures and isosurface/PyVista copies add roughly another
+#: 16-32 bytes/point transiently (~1-1.5 GB peak), still short of the
+#: multi-GB allocation an unchecked fine grid would request (water at
+#: spacing 0.05 / margin 10.0 is 78M points, benzene 133M).
+MAX_GRID_POINTS = 32_000_000
+
+
+def validate_wavefunction(wfn):
+    """Reject unphysical values in a loaded wavefunction.
+
+    Kept outside the canonical wavefunction.py, which is shared verbatim
+    across plugins; call right after loading. Primitive type numbers are
+    not stored on the object (only their powers), so an out-of-range type
+    surfaces as IndexError while reading; the GUI load path turns that
+    into a clean message. Negative EDF core coefficients are legitimate
+    Gaussian fit terms and are not rejected.
+    """
+    for name, values in (
+        ("coordinates", wfn.coords),
+        ("charges", wfn.charges),
+        ("exponents", wfn.exponents),
+        ("coefficients", wfn.coefficients),
+        ("occupations", wfn.occupations),
+        ("core exponents", wfn.core_exponents),
+        ("core coefficients", wfn.core_coefficients),
+    ):
+        if not np.isfinite(values).all():
+            raise WfnError(f"The {name} of the file are not finite numbers.")
+    if (wfn.exponents <= 0).any():
+        raise WfnError("The file has a Gaussian exponent that is not positive.")
+    if (wfn.occupations < 0).any():
+        raise WfnError("The file has a negative orbital occupation.")
+    if (wfn.core_exponents <= 0).any():
+        raise WfnError("The file has a core-density exponent that is not positive.")
+    if len(wfn.centers) and (
+        wfn.centers.min() < 0 or wfn.centers.max() >= len(wfn.coords)
+    ):
+        raise WfnError("A function of the file belongs to no atom.")
+    if len(wfn.core_centers) and (
+        wfn.core_centers.min() < 0 or wfn.core_centers.max() >= len(wfn.coords)
+    ):
+        raise WfnError("A core density of the file belongs to no atom.")
+    if len(wfn.powers) and (wfn.powers < 0).any():
+        raise WfnError("The file has functions beyond g, which are not supported.")
+    return wfn
 
 
 @dataclass
@@ -47,6 +94,7 @@ class ElfGrid:
     rho: np.ndarray  # shape (nx, ny, nz)
     elf: np.ndarray  # shape (nx, ny, nz)
     open_shell: bool = False
+    valence_elf: bool = False  # EDF core present: ELF excludes the core
     version: str = PLUGIN_VERSION
 
     @property
@@ -87,6 +135,7 @@ class ElfSlice:
     rho: np.ndarray  # shape (len(a2), len(a1))
     elf: np.ndarray  # shape (len(a2), len(a1))
     open_shell: bool = False
+    valence_elf: bool = False  # EDF core present: ELF excludes the core
     version: str = PLUGIN_VERSION
 
     @property
@@ -126,6 +175,8 @@ def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None):
     unknown, and mixing it into rho/grad rho alone would inflate ELF near
     the core. ELF is therefore the valence (orbital) ELF in that case.
     """
+    if chunk <= 0:
+        raise ValueError("Chunk size must be positive.")
     pts = np.asarray(points, dtype=float).reshape(-1, 3)
     n = len(pts)
     if n == 0:
@@ -214,6 +265,11 @@ def compute_grid(wfn, spacing=0.20, margin=3.0, progress=None, cancelled=None):
     """
     xs, ys, zs = grid_axes(wfn, spacing=spacing, margin=margin)
     nx, ny, nz = len(xs), len(ys), len(zs)
+    if nx * ny * nz > MAX_GRID_POINTS:
+        raise ValueError(
+            f"Grid would hold {nx * ny * nz:,} points; increase the spacing "
+            f"or reduce the margin (limit {MAX_GRID_POINTS:,})."
+        )
     yy, zz = np.meshgrid(ys, zs, indexing="ij")
     yz = np.column_stack([yy.ravel(), zz.ravel()])
     plane_n = len(yz)
@@ -258,6 +314,7 @@ def compute_grid(wfn, spacing=0.20, margin=3.0, progress=None, cancelled=None):
         rho=rho_grid,
         elf=elf_grid,
         open_shell=open_shell,
+        valence_elf=len(wfn.core_centers) > 0,
     )
 
 
@@ -420,6 +477,7 @@ def evaluate_plane(
         rho=rho.reshape(shape),
         elf=elf_vals.reshape(shape),
         open_shell=is_open_shell(wfn),
+        valence_elf=len(wfn.core_centers) > 0,
     )
 
 
@@ -429,6 +487,8 @@ def slice_to_csv(elf_slice, source_name=""):
     out.write(f"# ELF Analyzer v{PLUGIN_VERSION}\n")
     if source_name:
         out.write(f"# Source: {os.path.basename(source_name)}\n")
+    if elf_slice.valence_elf:
+        out.write("# Valence ELF (EDF core excluded); rho includes the core.\n")
     writer = csv.writer(out, lineterminator="\n")
     writer.writerow(
         [
@@ -475,7 +535,13 @@ def write_cube(path, wfn, grid):
         handle.write(
             f"ELF Analyzer v{PLUGIN_VERSION}" + (f" - {title}" if title else "") + "\n"
         )
-        handle.write("Electron Localization Function (ELF) 3D grid (atomic units)\n")
+        valence = grid.valence_elf or len(wfn.core_centers) > 0
+        handle.write(
+            "Valence Electron Localization Function (ELF, EDF core excluded) "
+            "3D grid (atomic units)\n"
+            if valence
+            else "Electron Localization Function (ELF) 3D grid (atomic units)\n"
+        )
         handle.write(
             f"{n_atoms:5d}{origin[0]:12.6f}{origin[1]:12.6f}{origin[2]:12.6f}\n"
         )

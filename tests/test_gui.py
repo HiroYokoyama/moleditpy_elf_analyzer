@@ -329,4 +329,16 @@ def test_edf_core_file_is_labelled_valence_elf(context, qapp, monkeypatch):
     assert window.load_file(path)
     assert "valence ELF (EDF core excluded)" in window.file_label.text()
     assert "valence ELF" in window.status.text()
+    # Electron count includes the 2-electron EDF core (10 orbital + 2 core).
+    assert "12 e⁻" in window.file_label.text()
+
+    window.open_slice()
+    assert "valence ELF" in window._slice.windowTitle()
+
+    # Host swap clears the file label and path, not just the results.
+    context.current_molecule = Chem.MolFromSmiles("C")
+    window.follow_host()
+    assert window.wfn is None and window.path == ""
+    assert window.file_label.text() == "No file opened."
+    assert window.file_label.toolTip() == ""
     window.close()
