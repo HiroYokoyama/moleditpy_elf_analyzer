@@ -7,6 +7,12 @@ Becke–Edgecombe / Savin electron localization function $\mathrm{ELF}(\mathbf{r
 for both closed-shell and open-shell (spin-polarized) systems, renders 3D ELF isosurfaces
 in the 3D viewer, and plots interactive 2D color-filled contour maps on arbitrary planes.
 
+## Screenshots
+
+| 3D ELF Isosurface ($\mathrm{H_2O}$, $\mathrm{ELF} = 0.82$) | 2D ELF Contour Map (Benzene molecular plane) |
+| :---: | :---: |
+| ![3D ELF Isosurface](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_elf_analyzer/main/img/elf_3d.png) | ![2D ELF Contour Map](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_elf_analyzer/main/img/elf_2d.png) |
+
 ## Usage
 
 1. Generate a `.wfn` or `.wfx` file (e.g. `orca_2aim name` for ORCA, `Output=WFN`/`Output=WFX` for Gaussian).
