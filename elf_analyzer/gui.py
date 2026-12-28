@@ -333,9 +333,7 @@ class ElfDialog(QDialog):
         self.slice_button.setEnabled(True)
         self.cube_button.setEnabled(False)
         shell_kind = "open-shell" if elf.is_open_shell(wfn) else "closed-shell"
-        core_note = (
-            ", valence ELF (EDF core excluded)" if len(wfn.core_centers) else ""
-        )
+        core_note = ", valence ELF (EDF core excluded)" if len(wfn.core_centers) else ""
         self.file_label.setText(
             f"{os.path.basename(path)} ({len(wfn.symbols)} atoms, "
             f"{wfn.all_electrons:g} e⁻, {shell_kind}{core_note})"
