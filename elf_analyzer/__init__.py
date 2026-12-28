@@ -5,7 +5,7 @@ import ntpath
 import os
 
 PLUGIN_NAME = "ELF Analyzer"
-PLUGIN_VERSION = "0.1.1"
+PLUGIN_VERSION = "0.1.2"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Electron localization function (ELF) analysis of wavefunction files (.wfn, .wfx): "
@@ -14,7 +14,7 @@ PLUGIN_DESCRIPTION = (
     "contour maps on molecular or coordinate planes."
 )
 PLUGIN_CATEGORY = "Analysis"
-PLUGIN_TAGS = ["Analysis", "ELF", "DFT", "Wavefunction"]
+PLUGIN_TAGS = ["Analysis", "DFT", "Wavefunction"]
 PLUGIN_DEPENDENCIES = ["matplotlib>=3.6.2"]
 PLUGIN_OPTIONAL_DEPENDENCIES = []
 PLUGIN_SUPPORTED_MOLEDITPY_VERSION = ">=5.0.0, <6.0.0"
