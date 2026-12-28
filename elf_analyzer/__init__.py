@@ -5,7 +5,7 @@ import ntpath
 import os
 
 PLUGIN_NAME = "ELF Analyzer"
-PLUGIN_VERSION = "0.1.2"
+PLUGIN_VERSION = "0.1.3"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Electron localization function (ELF) analysis of wavefunction files (.wfn, .wfx): "
@@ -108,5 +108,6 @@ def initialize(context):
     context.register_load_handler(load_state)
     context.register_document_reset_handler(handle_reset)
     context.add_menu_action(
-        "Extensions/ELF Analyzer...", lambda: _open_window(context, auto_load=True)
+        "Analysis/Wavefunction/ELF Analyzer...",
+        lambda: _open_window(context, auto_load=True),
     )
