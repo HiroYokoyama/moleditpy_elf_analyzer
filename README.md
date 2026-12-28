@@ -15,6 +15,13 @@ Becke–Edgecombe / Savin electron localization function ELF(r) ∈ [0, 1]
 for both closed-shell and open-shell (spin-polarized) systems, renders 3D ELF isosurfaces
 in the 3D viewer, and plots interactive 2D color-filled contour maps on arbitrary planes.
 
+For an ECP wavefunction that carries an EDF core density, the displayed ELF is
+the **valence ELF**: the EDF core density is excluded from ELF (it has no
+orbitals, so its kinetic energy density is unknown), although it is included
+in the returned total density. The dialog labels such files
+"valence ELF (EDF core excluded)", so low ELF near an ECP core is expected
+and is not a localization result for the core electrons.
+
 ## Screenshots
 
 | 3D ELF Isosurface (H₂O, ELF = 0.82) | 2D ELF Contour Map (Benzene molecular plane) |

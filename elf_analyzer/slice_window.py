@@ -170,6 +170,11 @@ class SliceWindow(QDialog):
 
     def set_wavefunction(self, wfn, options, source_name=""):
         self.wfn = wfn
+        self.setWindowTitle(
+            "ELF 2D Plane Contour Map (valence ELF, EDF core excluded)"
+            if len(wfn.core_centers)
+            else "ELF 2D Plane Contour Map"
+        )
         self.options = dict(options)
         self.source_name = source_name
         self.elf_slice = None
@@ -296,6 +301,8 @@ class SliceWindow(QDialog):
         ax.set_xlabel("u (Å)")
         ax.set_ylabel("v (Å)")
         title = "ELF 2D Contour Map"
+        if self.elf_slice.valence_elf:
+            title += " (valence ELF, EDF core excluded)"
         if self.elf_slice.open_shell:
             title += " (spin-polarized)"
         if self.source_name:

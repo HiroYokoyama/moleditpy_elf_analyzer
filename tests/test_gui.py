@@ -104,7 +104,6 @@ class FakeContext:
 
 @pytest.fixture
 def context(qapp, tmp_path, monkeypatch):
-    monkeypatch.setattr(plugin.elf, "CACHE_DIR", str(tmp_path / "elf_cache"))
     ctx = FakeContext()
     plugin.initialize(ctx)
     yield ctx
@@ -267,8 +266,8 @@ def test_slice_window_save_image_unsupported_format_handled(
     window.close()
 
 
-def test_gui_disk_cache_and_cube_export(context, qapp, tmp_path, monkeypatch):
-    """start_calculation caches to disk, reloads '(cached)' instantly, and exports .cube."""
+def test_gui_calculate_and_cube_export(context, qapp, tmp_path, monkeypatch):
+    """start_calculation computes (no disk cache) and exports .cube."""
     context.menus["Extensions/ELF Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
@@ -284,12 +283,13 @@ def test_gui_disk_cache_and_cube_export(context, qapp, tmp_path, monkeypatch):
     assert window.cube_button.isEnabled()
     assert "(cached)" not in window.status.text()
 
-    # Second calculation with identical parameters loads from disk cache synchronously
+    # No disk cache: a second calculation runs the worker again.
     window.grid = None
     window.start_calculation()
-    assert window._worker is None
+    assert window._worker is not None
+    assert window._worker.wait(30000)
+    qapp.processEvents()
     assert window.grid is not None
-    assert "(cached)" in window.status.text()
 
     # Export Cube...
     cube_file = str(tmp_path / "exported.cube")
@@ -300,4 +300,45 @@ def test_gui_disk_cache_and_cube_export(context, qapp, tmp_path, monkeypatch):
     assert os.path.isfile(cube_file)
     with open(cube_file, encoding="utf-8") as handle:
         assert "ELF Analyzer" in handle.readline()
+    window.close()
+
+
+def test_edf_core_file_is_labelled_valence_elf(context, qapp, monkeypatch):
+    """An EDF-core (ECP) file must say ELF excludes the core; others must not."""
+    import numpy as np
+
+    from elf_analyzer import gui
+
+    context.menus["Extensions/ELF Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    path = os.path.join(FOLDER, "h2o_631gd.wfn")
+    assert window.load_file(path)
+    assert "valence ELF" not in window.file_label.text()
+    assert "valence ELF" not in window.status.text()
+
+    real_read = gui.read_wfn
+
+    def read_with_core(p):
+        wfn = real_read(p)
+        wfn.core_centers = np.array([0])
+        wfn.core_exponents = np.array([5.0])
+        wfn.core_coefficients = np.array([2.0 * (5.0 / np.pi) ** 1.5])
+        return wfn
+
+    monkeypatch.setattr(gui, "read_wfn", read_with_core)
+    assert window.load_file(path)
+    assert "valence ELF (EDF core excluded)" in window.file_label.text()
+    assert "valence ELF" in window.status.text()
+    # Electron count includes the 2-electron EDF core (10 orbital + 2 core).
+    assert "12 e⁻" in window.file_label.text()
+
+    window.open_slice()
+    assert "valence ELF" in window._slice.windowTitle()
+
+    # Host swap clears the file label and path, not just the results.
+    context.current_molecule = Chem.MolFromSmiles("C")
+    window.follow_host()
+    assert window.wfn is None and window.path == ""
+    assert window.file_label.text() == "No file opened."
+    assert window.file_label.toolTip() == ""
     window.close()
