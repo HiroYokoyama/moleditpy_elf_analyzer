@@ -29,6 +29,9 @@ from .wavefunction import BOHR_TO_ANGSTROM, WfnError, read_wfn
 
 _LOG = logging.getLogger(__name__)
 _OVERLAY = "elf_surface"
+_SURFACE_KEYS = frozenset(
+    {"show_surface", "isovalue", "surface_color", "opacity", "smooth"}
+)
 _HOST_MARKS = {
     "selection_highlight",
     "measurement_labels",
@@ -110,7 +113,8 @@ class _GridWorker(QThread):
                 cancelled=self.isInterruptionRequested,
             )
         except (ValueError, RuntimeError, ArithmeticError, MemoryError, OSError) as exc:
-            self.failed.emit(str(exc))
+            if not self.isInterruptionRequested():
+                self.failed.emit(str(exc))
             return
         if not self.isInterruptionRequested() and grid is not None:
             self.finished_grid.emit(grid)
@@ -134,7 +138,10 @@ class ElfDialog(QDialog):
         self._molecule_actors = {}
         self._tracked_host = False
         self._worker = None
+        self._calc_id = 0
         self._slice = None
+        self._cache_dir = elf.CACHE_DIR
+        self._pending_margin = self.settings["grid_margin"]
         self.opening = False
 
         self.timer = QTimer(self)
@@ -249,6 +256,11 @@ class ElfDialog(QDialog):
         self.slice_button.setEnabled(False)
         self.slice_button.clicked.connect(self.open_slice)
         bottom.addWidget(self.slice_button)
+        self.cube_button = QPushButton("Export Cube...")
+        self.cube_button.setAutoDefault(False)
+        self.cube_button.setEnabled(False)
+        self.cube_button.clicked.connect(self.export_cube)
+        bottom.addWidget(self.cube_button)
         bottom.addStretch(1)
         layout.addLayout(bottom)
 
@@ -257,9 +269,12 @@ class ElfDialog(QDialog):
         layout.addWidget(self.status)
 
     def change_settings(self, patch):
+        old = self.settings
         self.settings = settings.sanitize({**self.settings, **patch})
         settings.save_settings(self.settings)
-        if self.grid is not None:
+        if self.grid is not None and any(
+            self.settings[k] != old[k] for k in _SURFACE_KEYS
+        ):
             self.draw()
 
     def choose_file(self):
@@ -310,6 +325,7 @@ class ElfDialog(QDialog):
         self.grid = None
         self.calc_button.setEnabled(True)
         self.slice_button.setEnabled(True)
+        self.cube_button.setEnabled(False)
         shell_kind = "open-shell" if elf.is_open_shell(wfn) else "closed-shell"
         self.file_label.setText(
             f"{os.path.basename(path)} ({len(wfn.symbols)} atoms, "
@@ -377,8 +393,11 @@ class ElfDialog(QDialog):
             self.close_slice()
             self.wfn = None
             self.grid = None
+            self._tracked_host = False
+            self._molecule_actors = {}
             self.calc_button.setEnabled(False)
             self.slice_button.setEnabled(False)
+            self.cube_button.setEnabled(False)
             self.timer.stop()
             self.status.setText("Another molecule is shown; ELF results cleared.")
             return
@@ -397,6 +416,23 @@ class ElfDialog(QDialog):
         )
         settings.save_settings(self.settings)
 
+        cached = elf.load_cached_grid(
+            self.path, spacing, margin, cache_dir=self._cache_dir
+        )
+        if cached is not None:
+            self.grid = cached
+            self.cube_button.setEnabled(True)
+            nx, ny, nz = cached.shape
+            mode = "open-shell" if cached.open_shell else "closed-shell"
+            self.status.setText(
+                f"Done ({mode}) (cached): {nx} × {ny} × {nz} grid "
+                f"({cached.n_points:,} points, spacing {cached.spacing:.2f} bohr)."
+            )
+            self.draw()
+            self.context.mark_project_modified()
+            return
+
+        self._pending_margin = margin
         self.open_button.setEnabled(False)
         self.calc_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
@@ -404,20 +440,36 @@ class ElfDialog(QDialog):
         self.progress.setVisible(True)
         self.status.setText("Calculating ELF grid...")
 
+        self._calc_id += 1
+        calc_id = self._calc_id
         worker = _GridWorker(self.wfn, spacing, margin, self)
-        worker.progressed.connect(self._on_progress)
-        worker.finished_grid.connect(self._on_finished)
-        worker.failed.connect(self._on_failed)
-        worker.finished.connect(self._on_worker_done)
+        worker.progressed.connect(
+            lambda text, frac, cid=calc_id: self._on_progress(text, frac, cid)
+        )
+        worker.finished_grid.connect(
+            lambda grid, cid=calc_id: self._on_finished(grid, cid)
+        )
+        worker.failed.connect(lambda msg, cid=calc_id: self._on_failed(msg, cid))
+        worker.finished.connect(lambda cid=calc_id: self._on_worker_done(cid))
+        worker.finished.connect(worker.deleteLater)
         self._worker = worker
         worker.start()
 
-    def _on_progress(self, text, frac):
+    def _on_progress(self, text, frac, calc_id=None):
+        if calc_id is not None and calc_id != self._calc_id:
+            return
         self.status.setText(text)
         self.progress.setValue(round(100 * max(0.0, min(1.0, frac))))
 
-    def _on_finished(self, grid):
+    def _on_finished(self, grid, calc_id=None):
+        if calc_id is not None and calc_id != self._calc_id:
+            return
         self.grid = grid
+        self.cube_button.setEnabled(True)
+        if self.path:
+            elf.save_cached_grid(
+                self.path, grid, self._pending_margin, cache_dir=self._cache_dir
+            )
         nx, ny, nz = grid.shape
         mode = "open-shell" if grid.open_shell else "closed-shell"
         self.status.setText(
@@ -427,11 +479,15 @@ class ElfDialog(QDialog):
         self.draw()
         self.context.mark_project_modified()
 
-    def _on_failed(self, message):
+    def _on_failed(self, message, calc_id=None):
+        if calc_id is not None and calc_id != self._calc_id:
+            return
         self.status.setText(f"Calculation failed: {message}")
         QMessageBox.critical(self, "ELF Analyzer", f"Calculation failed:\n{message}")
 
-    def _on_worker_done(self):
+    def _on_worker_done(self, calc_id=None):
+        if calc_id is not None and calc_id != self._calc_id:
+            return
         self._worker = None
         self.progress.setVisible(False)
         self.open_button.setEnabled(True)
@@ -439,11 +495,19 @@ class ElfDialog(QDialog):
         self.cancel_button.setEnabled(False)
 
     def _stop_worker(self):
+        self._calc_id += 1
         worker = self._worker
         if worker is not None:
+            for sig in (worker.progressed, worker.finished_grid, worker.failed):
+                try:
+                    sig.disconnect()
+                except RuntimeError:
+                    pass
             worker.requestInterruption()
-            worker.wait(5000)
+            finished = worker.wait(5000)
             self._worker = None
+            if finished:
+                worker.deleteLater()
             self.progress.setVisible(False)
             self.open_button.setEnabled(True)
             self.calc_button.setEnabled(self.wfn is not None)
@@ -495,6 +559,32 @@ class ElfDialog(QDialog):
         if self._slice is not None:
             self._slice.close()
 
+    def export_cube(self):
+        if self.wfn is None or self.grid is None:
+            return
+        stem = os.path.splitext(os.path.basename(self.path))[0] if self.path else "elf"
+        default = (
+            os.path.join(os.path.dirname(self.path), f"{stem}_elf.cube")
+            if self.path
+            else "elf.cube"
+        )
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export ELF 3D Cube File",
+            default,
+            "Gaussian Cube Files (*.cube *.cub);;All Files (*)",
+        )
+        if not path:
+            return
+        try:
+            elf.write_cube(path, self.wfn, self.grid)
+        except OSError as exc:
+            QMessageBox.critical(
+                self, "ELF Analyzer", f"Could not export cube file:\n{exc}"
+            )
+            return
+        self.status.setText(f"Exported cube file: {os.path.basename(path)}")
+
     def state_for_project(self):
         if not self.path or not self.is_shown():
             return {}
@@ -518,20 +608,41 @@ class ElfDialog(QDialog):
             },
         }
 
-    def restore(self, path, options=None):
-        self._stop_worker()
-        if isinstance(options, dict):
-            self.settings = settings.sanitize({**self.settings, **options})
+    def _sync_controls_from_settings(self):
+        controls = (
+            self.spacing_spin,
+            self.margin_spin,
+            self.show_check,
+            self.iso_spin,
+            self.color_choice,
+            self.opacity_spin,
+            self.smooth_check,
+        )
+        for ctrl in controls:
+            ctrl.blockSignals(True)
+        try:
             self.spacing_spin.setValue(self.settings["grid_spacing"])
             self.margin_spin.setValue(self.settings["grid_margin"])
+            self.show_check.setChecked(self.settings["show_surface"])
             self.iso_spin.setValue(self.settings["isovalue"])
             self.color_choice.setCurrentIndex(
                 max(0, self.color_choice.findData(self.settings["surface_color"]))
             )
             self.opacity_spin.setValue(self.settings["opacity"])
             self.smooth_check.setChecked(self.settings["smooth"])
+        finally:
+            for ctrl in controls:
+                ctrl.blockSignals(False)
+
+    def restore(self, path, options=None):
+        self._stop_worker()
         expected = self.context.current_molecule
-        self.load_file(path, expected=expected)
+        if not self.load_file(path, expected=expected):
+            return False
+        if isinstance(options, dict):
+            self.settings = settings.sanitize({**self.settings, **options})
+            self._sync_controls_from_settings()
+        return True
 
     def closeEvent(self, event):
         self._stop_worker()
