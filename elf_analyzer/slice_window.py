@@ -172,6 +172,7 @@ class SliceWindow(QDialog):
         self.wfn = wfn
         self.options = dict(options)
         self.source_name = source_name
+        self.elf_slice = None
 
         for combo in self.atom_combos:
             combo.blockSignals(True)
@@ -197,8 +198,12 @@ class SliceWindow(QDialog):
             max(0, self.cmap_combo.findData(self.options["slice_colormap"]))
         )
         self.cmap_combo.blockSignals(False)
+        self.contours_check.blockSignals(True)
         self.contours_check.setChecked(self.options["slice_contours"])
+        self.contours_check.blockSignals(False)
+        self.atoms_check.blockSignals(True)
         self.atoms_check.setChecked(self.options["slice_show_atoms"])
+        self.atoms_check.blockSignals(False)
         self._sync_atom_enabled()
         self.recompute()
 
@@ -313,7 +318,7 @@ class SliceWindow(QDialog):
             return
         try:
             self.figure.savefig(path, dpi=self.options["slice_dpi"])
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             QMessageBox.critical(self, "ELF Analyzer", f"Could not save image:\n{exc}")
 
     def export_csv(self):

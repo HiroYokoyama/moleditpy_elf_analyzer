@@ -163,3 +163,104 @@ def test_open_shell_label_in_gui(context, qapp):
     assert window.load_file(os.path.join(FOLDER, "ch2_triplet.wfn"))
     assert "open-shell" in window.file_label.text()
     window.close()
+
+
+def test_stale_worker_signals_ignored_after_stop(context, qapp, monkeypatch):
+    """Queued signals from a cancelled worker must not mutate state or redraw."""
+    context.menus["Extensions/ELF Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
+
+    window.spacing_spin.setValue(0.35)
+    window.margin_spin.setValue(2.0)
+    window.start_calculation()
+    stale_id = window._calc_id
+    window._stop_worker()
+
+    # Simulate stale signals arriving from the stopped worker
+    errors = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox, "critical", lambda *args: errors.append(args)
+    )
+    window._on_progress("Stale progress", 0.5, stale_id)
+    window._on_finished(MagicMock(), stale_id)
+    window._on_failed("Stale error", stale_id)
+    window._on_worker_done(stale_id)
+
+    assert window.grid is None
+    assert "elf_surface" not in context.plotter.actors
+    assert errors == []
+    assert "Stale" not in window.status.text()
+    window.close()
+
+
+def test_zero_actor_host_tracking_and_redraw(context, qapp):
+    """Host tracking works even when the plotter starts with 0 actors."""
+    context.menus["Extensions/ELF Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
+
+    # Simulate host having 0 actors when noted, then later populating actors
+    context.plotter.actors.clear()
+    window.note_molecule_actors()
+    assert not window.host_has_redrawn()
+
+    context.plotter.actors["atoms"] = pv.Actor()
+    assert window.host_has_redrawn()
+    window.follow_host()
+    assert not window.host_has_redrawn()
+    window.close()
+
+
+def test_restore_blocks_signals_and_preserves_settings_on_mismatch(
+    context, qapp, monkeypatch
+):
+    """restore() stops workers, rejects mismatched files cleanly, and applies valid options."""
+    context.menus["Extensions/ELF Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
+
+    save_calls = []
+    monkeypatch.setattr(
+        plugin.settings, "save_settings", lambda *a, **k: save_calls.append(a)
+    )
+    # Mismatched molecule (ch2 vs h2o) must not overwrite settings
+    orig_iso = window.settings["isovalue"]
+    assert not window.restore(
+        os.path.join(FOLDER, "ch2_triplet.wfn"), {"isovalue": 0.65}
+    )
+    assert window.settings["isovalue"] == orig_iso
+    assert save_calls == []
+
+    # Matching molecule applies options without spurious save_settings() calls
+    assert window.restore(
+        os.path.join(FOLDER, "h2o_631gd.wfn"), {"isovalue": 0.65, "smooth": False}
+    )
+    assert window.settings["isovalue"] == pytest.approx(0.65)
+    assert window.iso_spin.value() == pytest.approx(0.65)
+    assert not window.smooth_check.isChecked()
+    assert save_calls == []
+    window.close()
+
+
+def test_slice_window_save_image_unsupported_format_handled(
+    context, qapp, tmp_path, monkeypatch
+):
+    """Unsupported image extension shows a critical dialog instead of crashing."""
+    context.menus["Extensions/ELF Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
+    window.open_slice()
+    assert window._slice is not None
+
+    bad_path = str(tmp_path / "out.unsupported_ext")
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog, "getSaveFileName", lambda *a, **k: (bad_path, "")
+    )
+    errors = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox, "critical", lambda *a, **k: errors.append(a)
+    )
+    window._slice.save_image()
+    assert len(errors) == 1
+    window.close()
