@@ -200,6 +200,8 @@ class ElfDialog(QDialog):
         self._worker = None
         self._calc_id = 0
         self._slice = None
+        self._slice_atoms = None  # A1-A3 of the project, until the slice is opened
+        self._grid_status = ""
         self.opening = False
 
         self.timer = QTimer(self)
@@ -246,7 +248,7 @@ class ElfDialog(QDialog):
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setAutoDefault(False)
         self.cancel_button.setEnabled(False)
-        self.cancel_button.clicked.connect(self._stop_worker)
+        self.cancel_button.clicked.connect(self.cancel_calculation)
         calc_row.addWidget(self.cancel_button)
         grid_form.addRow(calc_row)
         layout.addWidget(grid_box)
@@ -390,6 +392,7 @@ class ElfDialog(QDialog):
         self.wfn = wfn
         self.path = path
         self.grid = None
+        self._slice_atoms = None
         self.calc_button.setEnabled(True)
         self.slice_button.setEnabled(True)
         self.cube_button.setEnabled(False)
@@ -546,10 +549,11 @@ class ElfDialog(QDialog):
             core_note = " Valence ELF (ECP core absent)."
         else:
             core_note = ""
-        self.status.setText(
+        self._grid_status = (
             f"Done ({mode}): {nx} × {ny} × {nz} grid ({grid.n_points:,} points, "
             f"spacing {grid.spacing:.2f} bohr).{core_note}"
         )
+        self.status.setText(self._grid_status)
         self.draw()
         self.context.mark_project_modified()
 
@@ -567,6 +571,13 @@ class ElfDialog(QDialog):
         self.open_button.setEnabled(True)
         self.calc_button.setEnabled(self.wfn is not None)
         self.cancel_button.setEnabled(False)
+
+    def cancel_calculation(self):
+        if self._worker is None:
+            return
+        self._stop_worker()
+        kept = " The previous grid is kept." if self.grid is not None else ""
+        self.status.setText(f"Calculation cancelled.{kept}")
 
     def _stop_worker(self):
         self._calc_id += 1
@@ -611,6 +622,8 @@ class ElfDialog(QDialog):
         plotter.remove_actor(_OVERLAY, render=False)
         if self.grid is None or not self.settings["show_surface"]:
             plotter.render()
+            if self.grid is not None:
+                self.status.setText(self._grid_status)
             return
         mesh = elf.isosurface_mesh(
             self.grid,
@@ -628,6 +641,13 @@ class ElfDialog(QDialog):
                 render=False,
             )
         plotter.render()
+        text = self._grid_status
+        if mesh is None:
+            text += (
+                f" No ELF = {self.settings['isovalue']:.2f} isosurface where the"
+                f" density reaches {elf.SURFACE_RHO_CUTOFF:g} a.u."
+            )
+        self.status.setText(text)
 
     def open_slice(self):
         if self.wfn is None:
@@ -635,10 +655,18 @@ class ElfDialog(QDialog):
         if self._slice is None:
             self._slice = SliceWindow(self.settings, self)
             self._slice.settings_changed.connect(self.change_settings)
-        self._slice.set_wavefunction(self.wfn, self.settings, self.path)
+        self._slice.set_wavefunction(
+            self.wfn, self.settings, self.path, atoms=self._chosen_atoms()
+        )
         self._slice.show()
         self._slice.raise_()
         self._slice.activateWindow()
+
+    def _chosen_atoms(self):
+        """A1-A3 of the slice of this file, or None if they were never chosen."""
+        if self._slice is not None and self._slice.wfn is self.wfn:
+            return self._slice.chosen_atoms()
+        return self._slice_atoms
 
     def close_slice(self):
         if self._slice is not None:
@@ -679,23 +707,12 @@ class ElfDialog(QDialog):
     def state_for_project(self):
         if not self.isVisible() or not self.path or not self.is_shown():
             return {}
+        atoms = self._chosen_atoms()
         return {
             "wfn": self.path,
             "options": {
-                k: self.settings[k]
-                for k in (
-                    "grid_spacing",
-                    "grid_margin",
-                    "isovalue",
-                    "surface_color",
-                    "opacity",
-                    "smooth",
-                    "slice_plane_mode",
-                    "slice_offset",
-                    "slice_margin",
-                    "slice_grid_size",
-                    "slice_colormap",
-                )
+                **({"slice_atoms": atoms} if atoms else {}),
+                **{k: self.settings[k] for k in settings.PROJECT_KEYS},
             },
         }
 
@@ -735,6 +752,13 @@ class ElfDialog(QDialog):
         if isinstance(options, dict):
             self.settings = settings.sanitize({**self.settings, **options})
             self._sync_controls_from_settings()
+            atoms = options.get("slice_atoms")
+            if (
+                isinstance(atoms, list)
+                and len(atoms) == 3
+                and all(type(k) is int and 0 <= k < len(self.wfn.coords) for k in atoms)
+            ):
+                self._slice_atoms = atoms
         return True
 
     def _cleanup_on_close(self):
