@@ -50,6 +50,7 @@ class SliceWindow(QDialog):
         self.wfn = None
         self.source_name = ""
         self.elf_slice = None
+        self.refresh = None  # called before a calculation; True if it replaces it
 
         layout = QVBoxLayout(self)
 
@@ -172,7 +173,12 @@ class SliceWindow(QDialog):
         self.options.update(patch)
         self.settings_changed.emit(patch)
 
-    def set_wavefunction(self, wfn, options, source_name=""):
+    def chosen_atoms(self):
+        """Indices of the atoms chosen as A1, A2 and A3."""
+        return [combo.currentData() for combo in self.atom_combos]
+
+    def set_wavefunction(self, wfn, options, source_name="", atoms=None):
+        """Show *wfn*; *atoms* are the indices for A1-A3 (default: chosen here)."""
         self.wfn = wfn
         if len(wfn.core_centers):
             win_title = "ELF 2D Plane Contour Map (valence ELF, EDF core excluded)"
@@ -192,8 +198,9 @@ class SliceWindow(QDialog):
                 combo.addItem(f"{sym}{i + 1}", i)
             combo.blockSignals(False)
 
-        defaults = elf.default_plane_atoms(wfn.coords, wfn.charges)
-        for combo, idx in zip(self.atom_combos, defaults):
+        if atoms is None:
+            atoms = elf.default_plane_atoms(wfn.coords, wfn.charges)
+        for combo, idx in zip(self.atom_combos, atoms):
             combo.setCurrentIndex(min(idx, max(0, combo.count() - 1)))
 
         self.plane_combo.blockSignals(True)
@@ -235,6 +242,10 @@ class SliceWindow(QDialog):
         if self.wfn is None:
             return
         self._emit_settings()
+        if self.refresh is not None and self.refresh():
+            if self.elf_slice is None:
+                self.redraw()  # no map rather than that of the old file
+            return
         plane, chosen = self._current_plane()
         self.elf_slice = elf.evaluate_plane(
             self.wfn,
@@ -317,6 +328,8 @@ class SliceWindow(QDialog):
             title += " (spin-polarized)"
         if self.source_name:
             title += f" — {os.path.basename(self.source_name)}"
+        if self.elf_slice.plane.arbitrary:
+            title += f"\n{elf.ARBITRARY_PLANE}"
         ax.set_title(title)
         self.figure.colorbar(cf, ax=ax, label="ELF", ticks=np.linspace(0.0, 1.0, 11))
         self.figure.tight_layout()

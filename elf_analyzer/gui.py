@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import threading
@@ -41,6 +42,18 @@ _HOST_MARKS = {
 }
 _SAME_ATOM = 0.01  # Angstrom
 _DETACHED_WORKERS: set[QThread] = set()
+
+
+def file_digest(path):
+    """SHA-256 of the content of a file, or None if it cannot be read."""
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            for block in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(block)
+    except OSError:
+        return None
+    return digest.hexdigest()
 
 
 def discard(window):
@@ -200,6 +213,10 @@ class ElfDialog(QDialog):
         self._worker = None
         self._calc_id = 0
         self._slice = None
+        self._slice_atoms = None  # A1-A3 of the project, until the slice is opened
+        self._grid_status = ""
+        self._digest = None  # of the file when it was read
+        self._reread_note = ""
         self.opening = False
 
         self.timer = QTimer(self)
@@ -246,7 +263,7 @@ class ElfDialog(QDialog):
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.setAutoDefault(False)
         self.cancel_button.setEnabled(False)
-        self.cancel_button.clicked.connect(self._stop_worker)
+        self.cancel_button.clicked.connect(self.cancel_calculation)
         calc_row.addWidget(self.cancel_button)
         grid_form.addRow(calc_row)
         layout.addWidget(grid_box)
@@ -361,7 +378,13 @@ class ElfDialog(QDialog):
             self.opening = False
         return True
 
-    def load_file(self, path, expected=None):
+    def load_file(self, path, expected=None, reread=False):
+        """Read *path* and show its molecule in a new document.
+
+        The document stays if *expected*, its molecule, is given, or if *reread*
+        and the file still holds the molecule that is shown.
+        """
+        digest = file_digest(path)
         try:
             wfn = elf.validate_wavefunction(read_wfn(path))
         except IndexError:
@@ -377,6 +400,9 @@ class ElfDialog(QDialog):
                 self, "ELF Analyzer", f"Could not read wavefunction:\n{exc}"
             )
             return False
+        shown = self.context.current_molecule if reread else None
+        if same_geometry(build_molecule(wfn), shown):
+            expected = shown
         if expected is not None and not same_geometry(build_molecule(wfn), expected):
             self.status.setText(
                 f"{os.path.basename(path)} does not match the project molecule."
@@ -390,6 +416,9 @@ class ElfDialog(QDialog):
         self.wfn = wfn
         self.path = path
         self.grid = None
+        self._slice_atoms = None
+        self._digest = digest
+        self._reread_note = ""
         self.calc_button.setEnabled(True)
         self.slice_button.setEnabled(True)
         self.cube_button.setEnabled(False)
@@ -421,6 +450,33 @@ class ElfDialog(QDialog):
             "Press Calculate ELF Grid for 3D isosurfaces or open 2D Plane Slice."
             + status_note
         )
+        return True
+
+    def _file_changed(self):
+        """Whether the file was rewritten since it was read."""
+        return file_digest(self.path) not in (None, self._digest)
+
+    def _read_again(self):
+        """Read the rewritten file; return whether its content is loaded now."""
+        atoms, before = self._chosen_atoms(), self._molecule
+        if not self.load_file(self.path, reread=True):
+            self.status.setText(
+                "The wavefunction file changed and was not read again;"
+                " nothing was calculated."
+            )
+            return False
+        if same_geometry(before, self._molecule):
+            self._slice_atoms = atoms
+        self._reread_note = " The file had changed and was read again."
+        self.status.setText(self.status.text() + self._reread_note)
+        return True
+
+    def _refresh_slice(self):
+        """Draw the slice from the rewritten file, if it was rewritten."""
+        if self.wfn is None or not self._file_changed():
+            return False
+        if self._read_again():
+            self.open_slice()
         return True
 
     def show_molecule(self, present=None):
@@ -500,6 +556,8 @@ class ElfDialog(QDialog):
             return
         spacing = self.spacing_spin.value()
         margin = self.margin_spin.value()
+        if self._file_changed() and not self._read_again():
+            return
         self.settings = settings.sanitize(
             {**self.settings, "grid_spacing": spacing, "grid_margin": margin}
         )
@@ -546,10 +604,11 @@ class ElfDialog(QDialog):
             core_note = " Valence ELF (ECP core absent)."
         else:
             core_note = ""
-        self.status.setText(
+        self._grid_status = (
             f"Done ({mode}): {nx} × {ny} × {nz} grid ({grid.n_points:,} points, "
-            f"spacing {grid.spacing:.2f} bohr).{core_note}"
+            f"spacing {grid.spacing:.2f} bohr).{core_note}{self._reread_note}"
         )
+        self.status.setText(self._grid_status)
         self.draw()
         self.context.mark_project_modified()
 
@@ -567,6 +626,18 @@ class ElfDialog(QDialog):
         self.open_button.setEnabled(True)
         self.calc_button.setEnabled(self.wfn is not None)
         self.cancel_button.setEnabled(False)
+
+    def cancel_calculation(self):
+        if self._worker is None:
+            return
+        self._stop_worker()
+        text = "Calculation cancelled."
+        if self.grid is not None:
+            text += (
+                " Still showing the previous grid"
+                f" (spacing {self.grid.spacing:.2f} bohr)."
+            )
+        self.status.setText(text)
 
     def _stop_worker(self):
         self._calc_id += 1
@@ -611,6 +682,8 @@ class ElfDialog(QDialog):
         plotter.remove_actor(_OVERLAY, render=False)
         if self.grid is None or not self.settings["show_surface"]:
             plotter.render()
+            if self.grid is not None:
+                self.status.setText(self._grid_status)
             return
         mesh = elf.isosurface_mesh(
             self.grid,
@@ -628,6 +701,13 @@ class ElfDialog(QDialog):
                 render=False,
             )
         plotter.render()
+        text = self._grid_status
+        if mesh is None:
+            text += (
+                f" No ELF = {self.settings['isovalue']:.2f} isosurface where the"
+                f" density reaches {elf.SURFACE_RHO_CUTOFF:g} a.u."
+            )
+        self.status.setText(text)
 
     def open_slice(self):
         if self.wfn is None:
@@ -635,10 +715,19 @@ class ElfDialog(QDialog):
         if self._slice is None:
             self._slice = SliceWindow(self.settings, self)
             self._slice.settings_changed.connect(self.change_settings)
-        self._slice.set_wavefunction(self.wfn, self.settings, self.path)
+            self._slice.refresh = self._refresh_slice
+        self._slice.set_wavefunction(
+            self.wfn, self.settings, self.path, atoms=self._chosen_atoms()
+        )
         self._slice.show()
         self._slice.raise_()
         self._slice.activateWindow()
+
+    def _chosen_atoms(self):
+        """A1-A3 of the slice of this file, or None if they were never chosen."""
+        if self._slice is not None and self._slice.wfn is self.wfn:
+            return self._slice.chosen_atoms()
+        return self._slice_atoms
 
     def close_slice(self):
         if self._slice is not None:
@@ -679,23 +768,12 @@ class ElfDialog(QDialog):
     def state_for_project(self):
         if not self.isVisible() or not self.path or not self.is_shown():
             return {}
+        atoms = self._chosen_atoms()
         return {
             "wfn": self.path,
             "options": {
-                k: self.settings[k]
-                for k in (
-                    "grid_spacing",
-                    "grid_margin",
-                    "isovalue",
-                    "surface_color",
-                    "opacity",
-                    "smooth",
-                    "slice_plane_mode",
-                    "slice_offset",
-                    "slice_margin",
-                    "slice_grid_size",
-                    "slice_colormap",
-                )
+                **({"slice_atoms": atoms} if atoms else {}),
+                **{k: self.settings[k] for k in settings.PROJECT_KEYS},
             },
         }
 
@@ -735,6 +813,13 @@ class ElfDialog(QDialog):
         if isinstance(options, dict):
             self.settings = settings.sanitize({**self.settings, **options})
             self._sync_controls_from_settings()
+            atoms = options.get("slice_atoms")
+            if (
+                isinstance(atoms, list)
+                and len(atoms) == 3
+                and all(type(k) is int and 0 <= k < len(self.wfn.coords) for k in atoms)
+            ):
+                self._slice_atoms = atoms
         return True
 
     def _cleanup_on_close(self):

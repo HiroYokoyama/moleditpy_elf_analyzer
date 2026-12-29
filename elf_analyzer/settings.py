@@ -57,6 +57,9 @@ DEFAULTS = {
     "slice_dpi": 300,
 }
 
+#: Stored in a project: everything that changes what is shown.
+PROJECT_KEYS = tuple(key for key in DEFAULTS if key != "slice_dpi")
+
 _BOUNDS = {
     "grid_spacing": (0.05, 0.50),
     "grid_margin": (0.5, 10.0),

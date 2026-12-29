@@ -1,5 +1,6 @@
 """Headless GUI and host-integration tests for the ELF Analyzer plugin."""
 
+import json
 import os
 from unittest.mock import MagicMock
 
@@ -701,4 +702,191 @@ def test_exports_guard_against_reentrant_clear_during_file_dialog(
     )
     window._slice.export_csv()
     assert not csv_out.exists()
+    window.close()
+
+
+def _opened(context, name):
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(os.path.join(FOLDER, name))
+    return window
+
+
+def _choose_atoms(window, atoms):
+    for combo, index in zip(window._slice.atom_combos, atoms):
+        combo.setCurrentIndex(index)
+    window._slice.recompute()
+
+
+def test_status_says_when_there_is_no_isosurface(context, qapp):
+    """ELF is 1 everywhere for one electron pair, so no surface can be drawn."""
+    window = _opened(context, "heh_sto.wfn")
+    window.spacing_spin.setValue(0.5)
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    assert "elf_surface" not in context.plotter.actors
+    assert "Done" in window.status.text()
+    assert "No ELF = 0.80 isosurface" in window.status.text()
+
+    window.grid.elf[:4] = 0.0
+    window.draw()
+    assert "elf_surface" in context.plotter.actors
+    assert "No ELF" not in window.status.text()
+    window.close()
+
+
+def test_cancel_is_reported(context, qapp):
+    window = _opened(context, "cubane.wfn")
+    window.spacing_spin.setValue(0.1)
+    window.start_calculation()
+    window.cancel_button.click()
+    qapp.processEvents()
+    assert window.grid is None and window._worker is None
+    assert window.status.text() == "Calculation cancelled."
+
+    # An earlier grid stays on screen: its spacing is not the one in the box.
+    window.spacing_spin.setValue(0.5)
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    grid = window.grid
+    window.spacing_spin.setValue(0.1)
+    window.start_calculation()
+    window.cancel_button.click()
+    qapp.processEvents()
+    assert window.grid is grid
+    assert "previous grid (spacing 0.50 bohr)" in window.status.text()
+    window.close()
+
+
+def test_slice_says_when_the_atoms_do_not_fix_the_plane(context, qapp):
+    window = _opened(context, "benzene.wfn")
+    window.open_slice()
+    window._slice.size_spin.setValue(20)
+    for atoms, on_a_line in (((0, 1, 6), True), ((0, 2, 4), False)):
+        _choose_atoms(window, atoms)
+        title = window._slice.figure.axes[0].get_title()
+        assert ("chosen freely" in title) is on_a_line
+    window.close()
+
+
+def test_slice_atoms_and_display_options_survive_reopening_and_project(context, qapp):
+    window = _opened(context, "cubane.wfn")
+    window.open_slice()
+    window._slice.size_spin.setValue(20)
+    _choose_atoms(window, (1, 8, 9))
+    window.open_slice()
+    assert window._slice.chosen_atoms() == [1, 8, 9]
+
+    hidden = {
+        "show_surface": window.show_check,
+        "slice_contours": window._slice.contours_check,
+        "slice_show_atoms": window._slice.atoms_check,
+    }
+    for box in hidden.values():
+        box.setChecked(False)
+    state = json.loads(json.dumps(context.save()))
+    for box in hidden.values():
+        box.setChecked(True)
+    assert window.restore(state["wfn"], state["options"])
+    assert not any(window.settings[key] for key in hidden)
+    assert context.save() == state  # also before the slice is opened again
+    window.open_slice()
+    assert window._slice.chosen_atoms() == [1, 8, 9]
+    assert not window._slice.contours_check.isChecked()
+
+    # Atoms that the molecule does not have are ignored; a new file starts afresh.
+    assert window.restore(state["wfn"], {"slice_atoms": [0, 1, 99]})
+    window.open_slice()
+    assert window._slice.chosen_atoms() == [0, 2, 4]
+    _choose_atoms(window, (1, 8, 9))
+    assert window.load_file(os.path.join(FOLDER, "benzene.wfn"))
+    window.open_slice()
+    assert window._slice.chosen_atoms() == [0, 2, 4]
+    window.close()
+
+
+def _copy(target, name="h2o_631gd.wfn"):
+    with open(os.path.join(FOLDER, name), encoding="utf-8") as handle:
+        target.write_text(handle.read(), encoding="utf-8")
+
+
+def test_rewritten_file_is_read_again_for_grid_and_slice(context, qapp, tmp_path):
+    """New orbitals for the same nuclei must not give the old results."""
+    path = tmp_path / "job.wfn"
+    _copy(path)
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(str(path))
+    molecule = context.current_molecule
+    window.open_slice()
+    window._slice.size_spin.setValue(20)
+    _choose_atoms(window, (1, 0, 2))
+    old_map = window._slice.elf_slice
+
+    def one_orbital():
+        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        for k, line in enumerate(lines):
+            if line.startswith("MO") and not line.startswith("MO  1 "):
+                lines[k] = line.replace("2.0000000", "0.0000000", 1)
+        path.write_text("".join(lines), encoding="utf-8")
+
+    one_orbital()
+    window._slice.update_button.click()
+    assert window._slice.isVisible()
+    assert window._slice.chosen_atoms() == [1, 0, 2]
+    assert window._slice.elf_slice.elf.shape == old_map.elf.shape
+    assert abs(window._slice.elf_slice.elf - old_map.elf).max() > 0.5
+    assert "read again" in window.status.text()
+
+    _copy(path)
+    window.spacing_spin.setValue(0.5)
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    assert window.grid.elf.min() < 0.5
+    assert "read again" in window.status.text()
+    assert context.current_molecule is molecule  # the document stays open
+    window.close()
+
+
+def test_unusable_rewritten_file_stops_the_calculation(
+    context, qapp, tmp_path, monkeypatch
+):
+    path = tmp_path / "job.wfn"
+    _copy(path)
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(str(path))
+    window.open_slice()
+    old_map = window._slice.elf_slice
+    path.write_text("unfinished", encoding="utf-8")
+    errors = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox, "critical", lambda *args: errors.append(args)
+    )
+    window.start_calculation()
+    assert window._worker is None and len(errors) == 1
+    assert "not read again" in window.status.text()
+    window._slice.recompute()
+    assert window._slice.elf_slice is old_map and len(errors) == 2
+    window.open_slice()
+    texts = [text.get_text() for text in window._slice.figure.axes[0].texts]
+    assert texts == ["No ELF slice computed."] and len(errors) == 3
+
+    # Another molecule in the file starts a new document; its atoms are its own.
+    _copy(path, "benzene.wfn")
+    window.open_slice()
+    assert len(context.current_molecule.GetAtoms()) == 12
+    assert window._slice.chosen_atoms() == [0, 2, 4]
+    window.close()
+
+
+def test_restoring_a_project_keeps_its_molecule(context, qapp):
+    window = _opened(context, "h2o_631gd.wfn")
+    own = Chem.Mol(context.current_molecule)
+    context._current_molecule = own
+    assert window.restore(os.path.join(FOLDER, "h2o_631gd.wfn"), {})
+    assert context.current_molecule is own
     window.close()
