@@ -531,3 +531,174 @@ def test_host_knows_that_bond_orders_are_unknown(context, monkeypatch):
     assert mol.GetIntProp("_xyz_skip_checks") == 1
     assert sum(atom.GetTotalNumHs() for atom in mol.GetAtoms()) == 0
     assert mol.GetRingInfo().NumRings() == 1
+
+
+def test_build_molecule_maps_zero_charge_ghost_atom_to_atomic_num_zero():
+    """Element-labeled zero-charge ghost atoms map to Chem.Atom(0) instead of real elements."""
+    import numpy as np
+
+    from elf_analyzer import gui
+    from elf_analyzer.wavefunction import read_wfn
+
+    wfn = read_wfn(os.path.join(FOLDER, "h2o_631gd.wfn"))
+    wfn.symbols = ["O", "H", "O"]
+    wfn.charges = np.array([8.0, 1.0, 0.0])
+    mol = gui.build_molecule(wfn)
+    assert [a.GetAtomicNum() for a in mol.GetAtoms()] == [8, 1, 0]
+
+
+def test_slice_window_2d_contour_matches_unmasked_elf_without_cutoff_cliff(
+    context, qapp, monkeypatch
+):
+    """2D contour plots display unmasked elf_slice.elf so plots match CSV and avoid rho=1e-4 cliffs."""
+    import numpy as np
+    from matplotlib.axes import Axes
+
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(os.path.join(FOLDER, "benzene.wfn"))
+
+    plotted = []
+    real_contourf = Axes.contourf
+
+    def capture_contourf(self, *args, **kwargs):
+        plotted.append(np.array(args[2], copy=True))
+        return real_contourf(self, *args, **kwargs)
+
+    monkeypatch.setattr(Axes, "contourf", capture_contourf)
+    window.open_slice()
+    assert window._slice is not None and window._slice.elf_slice is not None
+    assert plotted
+    sl = window._slice.elf_slice
+    assert (sl.rho < plugin.elf.SURFACE_RHO_CUTOFF).any()
+    assert np.array_equal(plotted[-1], sl.elf)
+    window.close()
+
+
+def test_cancelled_grid_worker_uses_event_after_qthread_deletion(qapp, monkeypatch):
+    """Surviving ThreadPoolExecutor threads never touch deleted C++ _GridWorker on cancel."""
+    import time
+
+    import shiboken6
+    from PySide6 import QtCore
+
+    from elf_analyzer import elf, gui
+    from elf_analyzer.wavefunction import read_wfn
+
+    wfn = read_wfn(os.path.join(FOLDER, "h2o_631gd.wfn"))
+    caught = []
+    real_eval = elf.evaluate_points
+
+    def tracking_eval(*args, **kwargs):
+        try:
+            return real_eval(*args, **kwargs)
+        except elf._Cancelled:
+            raise
+        except Exception as exc:
+            caught.append(exc)
+            raise
+
+    monkeypatch.setattr(elf, "evaluate_points", tracking_eval)
+
+    for _ in range(3):
+        worker = gui._GridWorker(wfn, spacing=0.09, margin=3.5)
+        worker.start()
+        time.sleep(0.03)
+        worker.requestInterruption()
+        assert worker._cancel.is_set()
+        assert worker.wait(5000)
+        worker.deleteLater()
+        QtCore.QTimer.singleShot(50, qapp.quit)
+        qapp.exec()
+        assert not shiboken6.isValid(worker)
+        time.sleep(0.1)
+
+    assert caught == []
+
+
+def test_restore_validates_before_stopping_worker_or_mutating(
+    context, qapp, monkeypatch
+):
+    """Failed restore() leaves an active worker and loaded session untouched."""
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
+
+    stopped = []
+    monkeypatch.setattr(window, "_stop_worker", lambda: stopped.append(True))
+
+    # Mismatched molecule does not stop an active worker or clear current state
+    assert not window.restore(
+        os.path.join(FOLDER, "ch2_triplet.wfn"), {"isovalue": 0.65}
+    )
+    assert stopped == []
+    assert window.wfn is not None
+
+    # Empty workspace also does not stop an active worker
+    context._current_molecule = None
+    assert not window.restore(
+        os.path.join(FOLDER, "h2o_631gd.wfn"), {"isovalue": 0.65}
+    )
+    assert stopped == []
+    window.close()
+
+
+def test_exports_guard_against_reentrant_clear_during_file_dialog(
+    context, qapp, tmp_path, monkeypatch
+):
+    """Clearing state while QFileDialog is open aborts cube/image/CSV exports cleanly."""
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
+
+    window.spacing_spin.setValue(0.45)
+    window.margin_spin.setValue(1.5)
+    window.start_calculation()
+    assert window._worker is not None and window._worker.wait(30000)
+    qapp.processEvents()
+    assert window.grid is not None
+
+    cube_out = tmp_path / "stale.cube"
+
+    def clear_then_return_cube(*_a, **_k):
+        window.wfn = None
+        window.grid = None
+        return str(cube_out), ""
+
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog, "getSaveFileName", clear_then_return_cube
+    )
+    window.export_cube()
+    assert not cube_out.exists()
+
+    # Reload and test 2D slice image and CSV export re-entrancy
+    assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
+    window.open_slice()
+    assert window._slice is not None and window._slice.elf_slice is not None
+
+    img_out = tmp_path / "stale.png"
+    csv_out = tmp_path / "stale.csv"
+
+    def clear_slice_then_return_img(*_a, **_k):
+        window._slice.elf_slice = None
+        return str(img_out), ""
+
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog, "getSaveFileName", clear_slice_then_return_img
+    )
+    window._slice.save_image()
+    assert not img_out.exists()
+
+    window._slice.recompute()
+    assert window._slice.elf_slice is not None
+
+    def clear_slice_then_return_csv(*_a, **_k):
+        window._slice.elf_slice = None
+        return str(csv_out), ""
+
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog, "getSaveFileName", clear_slice_then_return_csv
+    )
+    window._slice.export_csv()
+    assert not csv_out.exists()
+    window.close()
