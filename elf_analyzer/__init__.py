@@ -43,11 +43,19 @@ def _open_window(context, auto_load=False):
     from .gui import ElfDialog, discard
 
     window = context.get_window(WINDOW_ID)
-    if window is None or not window.isVisible():
+    try:
+        visible = window is not None and window.isVisible()
+    except RuntimeError:
+        window = None
+        visible = False
+    if not visible:
         old, window = window, ElfDialog(context, context.get_main_window())
         context.register_window(WINDOW_ID, window)
         if old is not None:
-            discard(old)
+            try:
+                discard(old)
+            except RuntimeError:
+                pass
     window.show()
     window.raise_()
     window.activateWindow()
@@ -96,6 +104,8 @@ def initialize(context):
         QTimer.singleShot(0, lambda: reopen(path, state.get("options")))
 
     def reopen(path, options):
+        if context.current_molecule is None:
+            return
         found = _find_file(path, context.get_current_file())
         if found is None:
             context.show_status_message(

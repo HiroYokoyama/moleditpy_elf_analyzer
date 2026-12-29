@@ -103,17 +103,19 @@ def sanitize(raw):
     return clean
 
 
-def load_settings(path=SETTINGS_FILE):
+def load_settings(path=None):
+    target = SETTINGS_FILE if path is None else path
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(target, encoding="utf-8") as handle:
             return sanitize(json.load(handle))
     except (OSError, ValueError):
         return dict(DEFAULTS)
 
 
-def save_settings(values, path=SETTINGS_FILE):
+def save_settings(values, path=None):
+    target = SETTINGS_FILE if path is None else path
     try:
-        with open(path, "w", encoding="utf-8") as handle:
+        with open(target, "w", encoding="utf-8") as handle:
             json.dump(sanitize(values), handle, indent=2)
     except OSError as exc:
         _LOG.warning("ELF Analyzer: saving settings failed: %s", exc)
