@@ -576,8 +576,13 @@ class ElfDialog(QDialog):
         if self._worker is None:
             return
         self._stop_worker()
-        kept = " The previous grid is kept." if self.grid is not None else ""
-        self.status.setText(f"Calculation cancelled.{kept}")
+        text = "Calculation cancelled."
+        if self.grid is not None:
+            text += (
+                " Still showing the previous grid"
+                f" (spacing {self.grid.spacing:.2f} bohr)."
+            )
+        self.status.setText(text)
 
     def _stop_worker(self):
         self._calc_id += 1

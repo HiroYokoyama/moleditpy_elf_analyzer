@@ -744,6 +744,19 @@ def test_cancel_is_reported(context, qapp):
     qapp.processEvents()
     assert window.grid is None and window._worker is None
     assert window.status.text() == "Calculation cancelled."
+
+    # An earlier grid stays on screen: its spacing is not the one in the box.
+    window.spacing_spin.setValue(0.5)
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    grid = window.grid
+    window.spacing_spin.setValue(0.1)
+    window.start_calculation()
+    window.cancel_button.click()
+    qapp.processEvents()
+    assert window.grid is grid
+    assert "previous grid (spacing 0.50 bohr)" in window.status.text()
     window.close()
 
 
