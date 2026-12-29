@@ -31,6 +31,8 @@ C_F_CLOSED = 0.3 * (3.0 * np.pi**2) ** (2.0 / 3.0)
 C_F_OPEN = 0.3 * (6.0 * np.pi**2) ** (2.0 / 3.0)
 #: Density cutoff below which ELF is set to 0.0 (matching Multiwfn).
 RHO_CUTOFF = 1e-10
+#: Density cutoff for masking asymptotic vacuum-tail ELF shells in visualizations.
+SURFACE_RHO_CUTOFF = 1e-4
 _SPIN_RHO_MIN = 1e-15
 _IN_PLANE = 1.0  # bohr; atoms within this distance are included in auto slice limits
 _COLLINEAR = 0.02
@@ -45,6 +47,36 @@ _THREADS = min(4, max(1, os.cpu_count() or 1))
 MAX_GRID_POINTS = 32_000_000
 
 
+class _Cancelled(Exception):
+    """Internal signal to abort an in-progress evaluation chunk."""
+
+
+def has_ecp(wfn):
+    """Return True if *wfn* uses an ECP (EDF core density or missing core electrons)."""
+    return bool(len(wfn.core_centers)) or bool(wfn.missing_cores())
+
+
+def has_unresolved_open_shell(wfn):
+    """Return True if *wfn* appears open-shell but alpha/beta spins are unresolved."""
+    if wfn.spin_occupations() is not None:
+        return False
+    if wfn.multiplicity not in (None, 1):
+        return True
+    if (
+        wfn.alpha_electrons is not None
+        and wfn.beta_electrons is not None
+        and abs(wfn.alpha_electrons - wfn.beta_electrons) > 1e-3
+    ):
+        return True
+    total = wfn.electrons
+    if abs(total - round(total)) < 0.05 and round(total) % 2 == 1:
+        return True
+    if wfn.multiplicity == 1:
+        return False
+    occ = wfn.occupations
+    return bool(len(occ) and (np.abs(occ - 1.0) < 0.1).any())
+
+
 def validate_wavefunction(wfn):
     """Reject unphysical values in a loaded wavefunction.
 
@@ -55,6 +87,8 @@ def validate_wavefunction(wfn):
     into a clean message. Negative EDF core coefficients are legitimate
     Gaussian fit terms and are not rejected.
     """
+    if len(wfn.coords) == 0:
+        raise WfnError("The file has no atoms.")
     for name, values in (
         ("coordinates", wfn.coords),
         ("charges", wfn.charges),
@@ -82,6 +116,11 @@ def validate_wavefunction(wfn):
         raise WfnError("A core density of the file belongs to no atom.")
     if len(wfn.powers) and (wfn.powers < 0).any():
         raise WfnError("The file has functions beyond g, which are not supported.")
+    if has_unresolved_open_shell(wfn):
+        raise WfnError(
+            "Open-shell wavefunction has unresolved alpha/beta spins; "
+            "use a .wfx file with spin types."
+        )
     return wfn
 
 
@@ -114,9 +153,12 @@ class Plane:
     axis1: np.ndarray
     axis2: np.ndarray
     arbitrary: bool = False
+    _normal: np.ndarray | None = None
 
     @property
     def normal(self):
+        if self._normal is not None:
+            return self._normal
         return np.cross(self.axis1, self.axis2)
 
     def project(self, points):
@@ -135,7 +177,8 @@ class ElfSlice:
     rho: np.ndarray  # shape (len(a2), len(a1))
     elf: np.ndarray  # shape (len(a2), len(a1))
     open_shell: bool = False
-    valence_elf: bool = False  # EDF core present: ELF excludes the core
+    valence_elf: bool = False  # ECP/EDF present: ELF excludes core electrons
+    edf_core: bool = False  # EDF core density is included in rho
     version: str = PLUGIN_VERSION
 
     @property
@@ -162,7 +205,7 @@ def _channel_quantities(phi, first, occ):
     return rho, grad_sq, g_kin
 
 
-def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None):
+def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None, _cancelled=None):
     """Return (rho, elf) at *points* (bohr, shape (N, 3)).
 
     Uses the spin-polarized Savin ELF when alpha/beta spin occupations are known
@@ -177,6 +220,11 @@ def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None):
     """
     if chunk <= 0:
         raise ValueError("Chunk size must be positive.")
+    if spin_polarized is None and has_unresolved_open_shell(wfn):
+        raise ValueError(
+            "Open-shell wavefunction has unresolved alpha/beta spins; "
+            "use a .wfx file with spin types."
+        )
     pts = np.asarray(points, dtype=float).reshape(-1, 3)
     n = len(pts)
     if n == 0:
@@ -194,6 +242,10 @@ def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None):
     elf_out = np.empty(n, dtype=float)
 
     for start in range(0, n, chunk):
+        if _cancelled is not None and _cancelled():
+            raise _Cancelled
+        if wfn.before_chunk is not None:
+            wfn.before_chunk()
         end = min(start + chunk, n)
         part = pts[start:end]
         phi, first, _ = wfn._fast_terms(part, False)
@@ -263,6 +315,11 @@ def compute_grid(wfn, spacing=0.20, margin=3.0, progress=None, cancelled=None):
     *cancelled* is an optional zero-argument callable returning True to abort.
     Returns an ElfGrid, or None if cancelled.
     """
+    if has_unresolved_open_shell(wfn):
+        raise ValueError(
+            "Open-shell wavefunction has unresolved alpha/beta spins; "
+            "use a .wfx file with spin types."
+        )
     xs, ys, zs = grid_axes(wfn, spacing=spacing, margin=margin)
     nx, ny, nz = len(xs), len(ys), len(zs)
     if nx * ny * nz > MAX_GRID_POINTS:
@@ -274,6 +331,7 @@ def compute_grid(wfn, spacing=0.20, margin=3.0, progress=None, cancelled=None):
     yz = np.column_stack([yy.ravel(), zz.ravel()])
     plane_n = len(yz)
     open_shell = is_open_shell(wfn)
+    valence_elf = has_ecp(wfn)
 
     def eval_slab(ix):
         if cancelled is not None and cancelled():
@@ -281,7 +339,10 @@ def compute_grid(wfn, spacing=0.20, margin=3.0, progress=None, cancelled=None):
         pts = np.empty((plane_n, 3), dtype=float)
         pts[:, 0] = xs[ix]
         pts[:, 1:] = yz
-        rho, elf_vals = evaluate_points(wfn, pts)
+        try:
+            rho, elf_vals = evaluate_points(wfn, pts, _cancelled=cancelled)
+        except _Cancelled:
+            return None
         return ix, rho.reshape(ny, nz), elf_vals.reshape(ny, nz)
 
     rho_grid = np.empty((nx, ny, nz), dtype=float)
@@ -290,12 +351,12 @@ def compute_grid(wfn, spacing=0.20, margin=3.0, progress=None, cancelled=None):
         progress("Evaluating ELF grid...", 0.0)
 
     done = 0
-    with ThreadPoolExecutor(max_workers=_THREADS) as pool:
+    pool = ThreadPoolExecutor(max_workers=_THREADS)
+    completed = False
+    try:
         futures = [pool.submit(eval_slab, ix) for ix in range(nx)]
         for fut in futures:
             if cancelled is not None and cancelled():
-                for pending in futures:
-                    pending.cancel()
                 return None
             res = fut.result()
             if res is None:
@@ -306,6 +367,9 @@ def compute_grid(wfn, spacing=0.20, margin=3.0, progress=None, cancelled=None):
             done += 1
             if progress is not None:
                 progress("Evaluating ELF grid...", done / nx)
+        completed = True
+    finally:
+        pool.shutdown(wait=completed, cancel_futures=not completed)
 
     origin = np.array([xs[0], ys[0], zs[0]], dtype=float)
     return ElfGrid(
@@ -314,13 +378,15 @@ def compute_grid(wfn, spacing=0.20, margin=3.0, progress=None, cancelled=None):
         rho=rho_grid,
         elf=elf_grid,
         open_shell=open_shell,
-        valence_elf=len(wfn.core_centers) > 0,
+        valence_elf=valence_elf,
     )
 
 
-def isosurface_mesh(grid, isovalue=0.80, smooth=True):
+def isosurface_mesh(grid, isovalue=0.80, smooth=True, rho_cutoff=SURFACE_RHO_CUTOFF):
     """Build a PyVista PolyData ELF isosurface in Angstrom.
 
+    Voxels with density below *rho_cutoff* are masked to 0.0 before contouring
+    to avoid spurious asymptotic vacuum-tail ELF shells at large grid margins.
     Returns None if the isosurface is empty.
     """
     import pyvista as pv
@@ -330,12 +396,17 @@ def isosurface_mesh(grid, isovalue=0.80, smooth=True):
         spacing=(grid.spacing * BOHR_TO_ANGSTROM,) * 3,
         origin=tuple(grid.origin * BOHR_TO_ANGSTROM),
     )
-    vol.point_data["elf"] = grid.elf.ravel(order="F")
+    elf_field = (
+        np.where(grid.rho >= rho_cutoff, grid.elf, 0.0)
+        if rho_cutoff > 0.0
+        else grid.elf
+    )
+    vol.point_data["elf"] = elf_field.ravel(order="F")
     surf = vol.contour([float(isovalue)], scalars="elf")
     if surf.n_points == 0:
         return None
     if smooth and surf.n_cells > 0:
-        surf = surf.smooth(n_iter=15, relaxation_factor=0.1)
+        surf = surf.smooth_taubin(n_iter=15, pass_band=0.1)
     return surf
 
 
@@ -387,17 +458,33 @@ def coordinate_plane(coords, plane_name="XY", offset=0.0):
     """Coordinate plane ('XY', 'XZ', or 'YZ') through the molecular center + *offset*."""
     key = plane_name.upper()
     axes = {
-        "XY": (np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])),
-        "XZ": (np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0])),
-        "YZ": (np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0])),
+        "XY": (
+            np.array([1.0, 0.0, 0.0]),
+            np.array([0.0, 1.0, 0.0]),
+            np.array([0.0, 0.0, 1.0]),
+        ),
+        "XZ": (
+            np.array([1.0, 0.0, 0.0]),
+            np.array([0.0, 0.0, 1.0]),
+            np.array([0.0, 1.0, 0.0]),
+        ),
+        "YZ": (
+            np.array([0.0, 1.0, 0.0]),
+            np.array([0.0, 0.0, 1.0]),
+            np.array([1.0, 0.0, 0.0]),
+        ),
     }
     if key not in axes:
         raise ValueError(f"Unsupported coordinate plane: {plane_name!r}")
     center = np.asarray(coords, dtype=float).mean(axis=0)
-    axis1, axis2 = axes[key]
-    plane = Plane(center, axis1, axis2, arbitrary=False)
-    plane.origin = center + float(offset) * plane.normal
-    return plane
+    axis1, axis2, normal = axes[key]
+    return Plane(
+        center + float(offset) * normal,
+        axis1,
+        axis2,
+        arbitrary=False,
+        _normal=normal,
+    )
 
 
 def default_plane_atoms(coords, charges):
@@ -451,6 +538,11 @@ def evaluate_plane(
     cancelled=None,
 ):
     """Evaluate ELF on a 2D *plane* through *wfn*. Returns ElfSlice or None."""
+    if has_unresolved_open_shell(wfn):
+        raise ValueError(
+            "Open-shell wavefunction has unresolved alpha/beta spins; "
+            "use a .wfx file with spin types."
+        )
     a1, a2 = plane_axes(
         wfn.coords, plane, margin=margin, size=size, chosen_atoms=chosen_atoms
     )
@@ -464,7 +556,12 @@ def evaluate_plane(
         if cancelled is not None and cancelled():
             return None
         end = min(start + _CHUNK, n)
-        r_part, e_part = evaluate_points(wfn, pts[start:end])
+        try:
+            r_part, e_part = evaluate_points(
+                wfn, pts[start:end], _cancelled=cancelled
+            )
+        except _Cancelled:
+            return None
         rho[start:end] = r_part
         elf_vals[start:end] = e_part
         if progress is not None:
@@ -477,7 +574,8 @@ def evaluate_plane(
         rho=rho.reshape(shape),
         elf=elf_vals.reshape(shape),
         open_shell=is_open_shell(wfn),
-        valence_elf=len(wfn.core_centers) > 0,
+        valence_elf=has_ecp(wfn),
+        edf_core=len(wfn.core_centers) > 0,
     )
 
 
@@ -488,7 +586,10 @@ def slice_to_csv(elf_slice, source_name=""):
     if source_name:
         out.write(f"# Source: {os.path.basename(source_name)}\n")
     if elf_slice.valence_elf:
-        out.write("# Valence ELF (EDF core excluded); rho includes the core.\n")
+        if elf_slice.edf_core:
+            out.write("# Valence ELF (EDF core excluded); rho includes the core.\n")
+        else:
+            out.write("# Valence ELF (ECP core absent).\n")
     writer = csv.writer(out, lineterminator="\n")
     writer.writerow(
         [
@@ -535,13 +636,21 @@ def write_cube(path, wfn, grid):
         handle.write(
             f"ELF Analyzer v{PLUGIN_VERSION}" + (f" - {title}" if title else "") + "\n"
         )
-        valence = grid.valence_elf or len(wfn.core_centers) > 0
-        handle.write(
-            "Valence Electron Localization Function (ELF, EDF core excluded) "
-            "3D grid (atomic units)\n"
-            if valence
-            else "Electron Localization Function (ELF) 3D grid (atomic units)\n"
-        )
+        has_edf = len(wfn.core_centers) > 0
+        valence = grid.valence_elf or has_ecp(wfn)
+        if has_edf:
+            subtitle = (
+                "Valence Electron Localization Function (ELF, EDF core excluded) "
+                "3D grid (atomic units)\n"
+            )
+        elif valence:
+            subtitle = (
+                "Valence Electron Localization Function (ELF, ECP core absent) "
+                "3D grid (atomic units)\n"
+            )
+        else:
+            subtitle = "Electron Localization Function (ELF) 3D grid (atomic units)\n"
+        handle.write(subtitle)
         handle.write(
             f"{n_atoms:5d}{origin[0]:12.6f}{origin[1]:12.6f}{origin[2]:12.6f}\n"
         )
@@ -558,6 +667,7 @@ def write_cube(path, wfn, grid):
             for iy in range(ny):
                 row = elf_vals[ix, iy]
                 handle.writelines(
-                    "".join(f"{val:13.5E}" for val in row[start : start + 6]) + "\n"
+                    "".join(f"{float(val):14.5E}" for val in row[start : start + 6])
+                    + "\n"
                     for start in range(0, nz, 6)
                 )

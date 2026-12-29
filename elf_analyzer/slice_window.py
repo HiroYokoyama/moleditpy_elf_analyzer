@@ -5,13 +5,6 @@ from __future__ import annotations
 import os
 
 import numpy as np
-from matplotlib.backends.backend_qtagg import (
-    FigureCanvasQTAgg as FigureCanvas,
-)
-from matplotlib.backends.backend_qtagg import (
-    NavigationToolbar2QT as NavigationToolbar,
-)
-from matplotlib.figure import Figure
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -26,6 +19,17 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QVBoxLayout,
 )
+
+# PySide6 must be imported before matplotlib.backends.backend_qtagg so
+# matplotlib's qt_compat selects PySide6 rather than PyQt6.
+# isort: split
+from matplotlib.backends.backend_qtagg import (
+    FigureCanvasQTAgg as FigureCanvas,
+)
+from matplotlib.backends.backend_qtagg import (
+    NavigationToolbar2QT as NavigationToolbar,
+)
+from matplotlib.figure import Figure
 
 from . import elf, settings
 from .wavefunction import BOHR_TO_ANGSTROM
@@ -170,11 +174,13 @@ class SliceWindow(QDialog):
 
     def set_wavefunction(self, wfn, options, source_name=""):
         self.wfn = wfn
-        self.setWindowTitle(
-            "ELF 2D Plane Contour Map (valence ELF, EDF core excluded)"
-            if len(wfn.core_centers)
-            else "ELF 2D Plane Contour Map"
-        )
+        if len(wfn.core_centers):
+            win_title = "ELF 2D Plane Contour Map (valence ELF, EDF core excluded)"
+        elif elf.has_ecp(wfn):
+            win_title = "ELF 2D Plane Contour Map (valence ELF, ECP core absent)"
+        else:
+            win_title = "ELF 2D Plane Contour Map"
+        self.setWindowTitle(win_title)
         self.options = dict(options)
         self.source_name = source_name
         self.elf_slice = None
@@ -249,11 +255,14 @@ class SliceWindow(QDialog):
 
         u_ang = self.elf_slice.a1 * BOHR_TO_ANGSTROM
         v_ang = self.elf_slice.a2 * BOHR_TO_ANGSTROM
+        plot_elf = np.where(
+            self.elf_slice.rho >= elf.SURFACE_RHO_CUTOFF, self.elf_slice.elf, 0.0
+        )
         levels = np.linspace(0.0, 1.0, 21)
         cf = ax.contourf(
             u_ang,
             v_ang,
-            self.elf_slice.elf,
+            plot_elf,
             levels=levels,
             cmap=self.options["slice_colormap"],
             vmin=0.0,
@@ -263,7 +272,7 @@ class SliceWindow(QDialog):
             ax.contour(
                 u_ang,
                 v_ang,
-                self.elf_slice.elf,
+                plot_elf,
                 levels=np.linspace(0.1, 0.9, 9),
                 colors="#222222",
                 linewidths=0.5,
@@ -302,7 +311,10 @@ class SliceWindow(QDialog):
         ax.set_ylabel("v (Å)")
         title = "ELF 2D Contour Map"
         if self.elf_slice.valence_elf:
-            title += " (valence ELF, EDF core excluded)"
+            if self.elf_slice.edf_core:
+                title += " (valence ELF, EDF core excluded)"
+            else:
+                title += " (valence ELF, ECP core absent)"
         if self.elf_slice.open_shell:
             title += " (spin-polarized)"
         if self.source_name:

@@ -476,3 +476,227 @@ def test_numerical_regression_points_and_full_grid():
         assert float(grid.elf.mean()) == pytest.approx(exp_mean, rel=1e-6), fname
         assert float(grid.elf.max()) == pytest.approx(exp_max, rel=1e-6), fname
         assert int(np.sum(grid.elf > 0.8)) == exp_gt08, fname
+
+
+def test_isosurface_masks_asymptotic_vacuum_shells():
+    """Large-margin 3D isosurfaces mask vacuum-tail ELF inflation without altering evaluate_points."""
+    pytest.importorskip("pyvista")
+    from elf_analyzer.wavefunction import BOHR_TO_ANGSTROM
+
+    wfn = load("h2o_631gd.wfn")
+    grid = elf.compute_grid(wfn, spacing=0.35, margin=6.0)
+    assert grid is not None
+    coords_ang = wfn.coords * BOHR_TO_ANGSTROM
+
+    unmasked = elf.isosurface_mesh(grid, isovalue=0.80, smooth=False, rho_cutoff=0.0)
+    assert unmasked is not None
+    unmasked_dist = (
+        np.linalg.norm(
+            unmasked.points[:, None, :] - coords_ang[None, :, :], axis=2
+        ).min(axis=1)
+        / BOHR_TO_ANGSTROM
+    )
+    assert unmasked_dist.max() > 5.0  # confirms vacuum shell exists without cutoff
+
+    masked = elf.isosurface_mesh(grid, isovalue=0.80, smooth=False)
+    assert masked is not None and masked.n_points > 0
+    masked_dist = (
+        np.linalg.norm(
+            masked.points[:, None, :] - coords_ang[None, :, :], axis=2
+        ).min(axis=1)
+        / BOHR_TO_ANGSTROM
+    )
+    assert masked_dist.max() < 3.0
+
+
+def test_isosurface_taubin_smoothing_preserves_volume_and_isovalue():
+    """Taubin-smoothed ELF isosurface preserves enclosed volume and stays near target isovalue."""
+    pytest.importorskip("pyvista")
+    from elf_analyzer.wavefunction import BOHR_TO_ANGSTROM
+
+    wfn = load("h2o_631gd.wfn")
+    grid = elf.compute_grid(wfn, spacing=0.25, margin=2.0)
+    assert grid is not None
+
+    raw = elf.isosurface_mesh(grid, isovalue=0.80, smooth=False)
+    smoothed = elf.isosurface_mesh(grid, isovalue=0.80, smooth=True)
+    assert raw is not None and smoothed is not None
+
+    # Volume-preserving smoothing avoids the >6% shrinkage of Laplacian smoothing
+    assert smoothed.volume == pytest.approx(raw.volume, rel=0.02)
+
+    _, elf_at_verts = elf.evaluate_points(wfn, smoothed.points / BOHR_TO_ANGSTROM)
+    assert abs(float(elf_at_verts.mean()) - 0.80) < 0.01
+    assert float(np.abs(elf_at_verts - 0.80).mean()) < 0.012
+
+
+def test_unresolved_open_shell_rejected():
+    """Open-shell wavefunctions with unresolved spins must not silently run as closed-shell."""
+    # 1. Open-shell .wfx with multiplicity > 1 and spin types all "ab"
+    wfn_mult = load("h2o_631gd.wfn")
+    wfn_mult.multiplicity = 3
+    wfn_mult.spins = ["ab"] * len(wfn_mult.occupations)
+    assert wfn_mult.spin_occupations() is None
+    assert elf.has_unresolved_open_shell(wfn_mult)
+
+    # 2. Mismatched alpha/beta electron counts with unknown spins
+    wfn_ab = load("h2o_631gd.wfn")
+    wfn_ab.alpha_electrons = 5.0
+    wfn_ab.beta_electrons = 3.0
+    wfn_ab.spins = ["?"] * len(wfn_ab.occupations)
+    assert wfn_ab.spin_occupations() is None
+    assert elf.has_unresolved_open_shell(wfn_ab)
+
+    # 3. UHF .wfn missing orbital energies (singly occupied occ == 1.0)
+    wfn_no_e = load("ch2_triplet.wfn")
+    wfn_no_e.energies = None
+    assert wfn_no_e.spin_occupations() is None
+    assert elf.has_unresolved_open_shell(wfn_no_e)
+
+    # 4. Pure-alpha triplet .wfn (2 electrons, occ = [1, 1], increasing energies)
+    wfn_pure_a = load("ch2_triplet.wfn")
+    wfn_pure_a.occupations = np.array([1.0, 1.0])
+    wfn_pure_a.coefficients = wfn_pure_a.coefficients[:2].copy()
+    wfn_pure_a.energies = np.array([-1.0, -0.5])
+    assert wfn_pure_a.spin_occupations() is None
+    assert elf.has_unresolved_open_shell(wfn_pure_a)
+
+    # 5. Odd electron count fractional NOs
+    wfn_odd = load("h2o_631gd.wfn")
+    wfn_odd.occupations = np.array([1.95, 1.95, 1.95, 1.95, 1.20])
+    assert wfn_odd.spin_occupations() is None
+    assert elf.has_unresolved_open_shell(wfn_odd)
+
+    for bad in (wfn_mult, wfn_ab, wfn_no_e, wfn_pure_a, wfn_odd):
+        with pytest.raises(WfnError, match="unresolved alpha/beta spins"):
+            elf.validate_wavefunction(bad)
+        with pytest.raises(ValueError, match="unresolved alpha/beta spins"):
+            elf.evaluate_points(bad, [[0.0, 0.0, 0.0]])
+        with pytest.raises(ValueError, match="unresolved alpha/beta spins"):
+            elf.compute_grid(bad, spacing=0.5, margin=1.0)
+        plane = elf.coordinate_plane(bad.coords, "XY")
+        with pytest.raises(ValueError, match="unresolved alpha/beta spins"):
+            elf.evaluate_plane(bad, plane, margin=1.0, size=5)
+
+    # Explicit spin_polarized=False opt-in still succeeds
+    rho, vals = elf.evaluate_points(
+        wfn_no_e, [[0.0, 0.0, 0.0]], spin_polarized=False
+    )
+    assert np.isfinite(rho).all() and np.isfinite(vals).all()
+
+    # Explicit closed-shell singlet NO .wfx (multiplicity == 1, occ = [2.0, 1.0, 1.0])
+    wfn_singlet_no = load("h2o_631gd.wfn")
+    wfn_singlet_no.multiplicity = 1
+    wfn_singlet_no.occupations = np.array([2.0, 1.0, 1.0])
+    wfn_singlet_no.coefficients = wfn_singlet_no.coefficients[:3].copy()
+    assert wfn_singlet_no.spin_occupations() is None
+    assert not elf.has_unresolved_open_shell(wfn_singlet_no)
+    assert elf.validate_wavefunction(wfn_singlet_no) is wfn_singlet_no
+    rho_s, vals_s = elf.evaluate_points(wfn_singlet_no, [[0.0, 0.0, 0.0]])
+    assert np.isfinite(rho_s).all() and np.all((vals_s >= 0.0) & (vals_s <= 1.0))
+
+
+def test_coordinate_plane_xz_offset_shifts_along_plus_y():
+    """XZ plane keeps X horizontal, Z vertical, and shifts along +Y for positive offset."""
+    coords = np.array([[1.0, 2.0, 3.0], [3.0, 2.0, 3.0]])
+    center = coords.mean(axis=0)
+
+    xz = elf.coordinate_plane(coords, "XZ", offset=1.5)
+    assert np.allclose(xz.axis1, [1.0, 0.0, 0.0])
+    assert np.allclose(xz.axis2, [0.0, 0.0, 1.0])
+    assert np.allclose(xz.normal, [0.0, 1.0, 0.0])
+    assert np.allclose(xz.origin, center + [0.0, 1.5, 0.0])
+    proj = xz.project([[4.0, 5.0, 6.0]])
+    assert np.allclose(proj[0], [4.0 - center[0], 6.0 - center[2], 5.0 - (center[1] + 1.5)])
+
+    xy = elf.coordinate_plane(coords, "XY", offset=1.5)
+    assert np.allclose(xy.normal, [0.0, 0.0, 1.0])
+    assert np.allclose(xy.origin, center + [0.0, 0.0, 1.5])
+
+    yz = elf.coordinate_plane(coords, "YZ", offset=1.5)
+    assert np.allclose(yz.normal, [1.0, 0.0, 0.0])
+    assert np.allclose(yz.origin, center + [1.5, 0.0, 0.0])
+
+
+def test_ecp_without_edf_detected_as_valence_elf(tmp_path):
+    """ECP wavefunctions without EDF densities are flagged as valence-only ELF."""
+    wfn = load("gaussian_hi_lanl2dz.wfx")
+    wfn.core_centers = np.zeros(0, dtype=int)
+    wfn.core_exponents = np.zeros(0)
+    wfn.core_coefficients = np.zeros(0)
+    assert wfn.missing_cores() == [1]
+    assert elf.has_ecp(wfn)
+
+    plane = elf.coordinate_plane(wfn.coords, "XY")
+    sl = elf.evaluate_plane(wfn, plane, margin=1.0, size=8)
+    assert sl is not None and sl.valence_elf and not sl.edf_core
+    assert "# Valence ELF (ECP core absent)." in elf.slice_to_csv(sl)
+
+    grid = elf.compute_grid(wfn, spacing=0.60, margin=1.0)
+    assert grid is not None and grid.valence_elf
+    cube_path = tmp_path / "ecp_no_edf.cube"
+    elf.write_cube(str(cube_path), wfn, grid)
+    lines = cube_path.read_text(encoding="utf-8").splitlines()
+    assert "Valence" in lines[1] and "ECP core absent" in lines[1]
+
+
+def test_validate_wavefunction_rejects_zero_atoms():
+    """Zero-atom wavefunctions are rejected by validate_wavefunction."""
+    from elf_analyzer.wavefunction import Wavefunction
+
+    empty = Wavefunction(
+        symbols=[],
+        coords=np.zeros((0, 3)),
+        charges=np.zeros(0),
+        centers=np.zeros(0, dtype=int),
+        types=[],
+        exponents=np.zeros(0),
+        coefficients=np.zeros((0, 0)),
+        occ=np.zeros(0),
+    )
+    with pytest.raises(WfnError, match="no atoms"):
+        elf.validate_wavefunction(empty)
+
+
+def test_write_cube_no_token_fusion_for_negative_three_digit_exponent(tmp_path):
+    """Negative values with 3-digit exponents must not fuse into adjacent cube tokens."""
+    wfn = load("h2o_631gd.wfn")
+    arr = np.full((2, 2, 6), -1.23456e-100, dtype=float)
+    grid = elf.ElfGrid(origin=np.zeros(3), spacing=0.5, rho=np.ones((2, 2, 6)), elf=arr)
+    cube_path = tmp_path / "neg_exp.cube"
+    elf.write_cube(str(cube_path), wfn, grid)
+
+    lines = cube_path.read_text(encoding="utf-8").splitlines()
+    data_lines = lines[6 + len(wfn.symbols) :]
+    assert len(data_lines) == 4
+    for line in data_lines:
+        toks = line.split()
+        assert len(toks) == 6
+        assert [float(t) for t in toks] == pytest.approx([-1.23456e-100] * 6)
+
+
+def test_compute_grid_cancellation_mid_slab_and_nonblocking_shutdown(monkeypatch):
+    """Cancelled compute_grid aborts promptly and shuts down executor without waiting."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    wfn = load("h2o_631gd.wfn")
+    shutdown_calls = []
+    real_shutdown = ThreadPoolExecutor.shutdown
+
+    def tracking_shutdown(self, wait=True, *, cancel_futures=False):
+        shutdown_calls.append((wait, cancel_futures))
+        return real_shutdown(self, wait=wait, cancel_futures=cancel_futures)
+
+    monkeypatch.setattr(ThreadPoolExecutor, "shutdown", tracking_shutdown)
+    calls = 0
+
+    def cancel_after_first():
+        nonlocal calls
+        calls += 1
+        return calls > 1
+
+    result = elf.compute_grid(
+        wfn, spacing=0.35, margin=2.0, cancelled=cancel_after_first
+    )
+    assert result is None
+    assert shutdown_calls == [(False, True)]

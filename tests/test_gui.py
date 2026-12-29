@@ -14,6 +14,7 @@ pv = pytest.importorskip("pyvista")
 from rdkit import Chem
 
 import elf_analyzer as plugin
+from elf_analyzer import settings
 
 FOLDER = os.path.join(os.path.dirname(__file__), "sample_outputs")
 
@@ -104,6 +105,9 @@ class FakeContext:
 
 @pytest.fixture
 def context(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        settings, "SETTINGS_FILE", str(tmp_path / "settings.json")
+    )
     ctx = FakeContext()
     plugin.initialize(ctx)
     yield ctx
@@ -341,4 +345,175 @@ def test_edf_core_file_is_labelled_valence_elf(context, qapp, monkeypatch):
     assert window.wfn is None and window.path == ""
     assert window.file_label.text() == "No file opened."
     assert window.file_label.toolTip() == ""
+    window.close()
+
+
+def test_build_molecule_maps_deuterium_and_tritium_to_hydrogen():
+    """D and T isotopes must map to atomic number 1 instead of dummy atom 0."""
+    from elf_analyzer import gui
+    from elf_analyzer.wavefunction import read_wfn
+
+    wfn = read_wfn(os.path.join(FOLDER, "h2o_631gd.wfn"))
+    wfn.symbols = ["O", "D", "T"]
+    mol = gui.build_molecule(wfn)
+    assert [a.GetAtomicNum() for a in mol.GetAtoms()] == [8, 1, 1]
+
+
+def test_reject_and_close_clear_memory_and_prevent_zombie_save_state(context, qapp):
+    """Escape (reject) closes cleanly, releases grid/wfn, and suppresses zombie project state."""
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
+    window.spacing_spin.setValue(0.45)
+    window.margin_spin.setValue(1.5)
+    window.start_calculation()
+    assert window._worker is not None and window._worker.wait(30000)
+    qapp.processEvents()
+    assert window.grid is not None
+    assert context.save() != {}
+
+    window.reject()
+    qapp.processEvents()
+    assert not window.isVisible()
+    assert window.grid is None
+    assert window.wfn is None
+    assert window.path == ""
+    assert context.save() == {}
+    assert "elf_surface" not in context.plotter.actors
+
+
+def test_restore_skips_when_workspace_is_empty(context, qapp):
+    """restore() must not load a new molecule when context.current_molecule is None."""
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert context.current_molecule is None
+    assert not window.restore(
+        os.path.join(FOLDER, "h2o_631gd.wfn"), {"isovalue": 0.65}
+    )
+    assert context.current_molecule is None
+    assert window.wfn is None
+    window.close()
+
+
+def test_open_window_and_clear_overlay_handle_deleted_objects(context, qapp):
+    """RuntimeError from deleted Qt windows or plotters is handled without crashing."""
+
+    class DeletedWindow:
+        def isVisible(self):
+            raise RuntimeError("Internal C++ object already deleted")
+
+    context.windows[plugin.WINDOW_ID] = DeletedWindow()
+    window = plugin._open_window(context)
+    assert window.isVisible()
+
+    # Also test discard raising RuntimeError when replacing an invisible old window
+    class InvisibleBrokenWindow:
+        def isVisible(self):
+            return False
+
+        def _stop_worker(self):
+            raise RuntimeError("already deleted")
+
+    context.windows[plugin.WINDOW_ID] = InvisibleBrokenWindow()
+    window2 = plugin._open_window(context)
+    assert window2.isVisible()
+
+    # clear_overlay handles RuntimeError from a torn-down plotter
+    broken_plotter = MagicMock()
+    broken_plotter.remove_actor.side_effect = RuntimeError("plotter destroyed")
+    context.plotter = broken_plotter
+    window2.clear_overlay()
+    window.close()
+    window2.close()
+
+
+def test_stop_worker_detaches_thread_on_timeout(context, qapp):
+    """A worker still running after wait() timeout is detached rather than aborted."""
+    from elf_analyzer import gui
+
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+
+    finished_callbacks = []
+
+    class StubSignal:
+        def disconnect(self):
+            pass
+
+        def connect(self, fn):
+            finished_callbacks.append(fn)
+
+    fake_worker = MagicMock()
+    fake_worker.progressed = StubSignal()
+    fake_worker.finished_grid = StubSignal()
+    fake_worker.failed = StubSignal()
+    fake_worker.finished = StubSignal()
+    fake_worker.wait.return_value = False
+    fake_worker.isRunning.return_value = True
+
+    window._worker = fake_worker
+    window._stop_worker()
+
+    assert window._worker is None
+    fake_worker.requestInterruption.assert_called_once()
+    fake_worker.setParent.assert_called_once_with(None)
+    assert fake_worker in gui._DETACHED_WORKERS
+    # Simulate late completion cleaning up the detached reference
+    for cb in finished_callbacks:
+        cb()
+    assert fake_worker not in gui._DETACHED_WORKERS
+    fake_worker.deleteLater.assert_called()
+    window.close()
+
+
+def test_ecp_without_edf_is_labelled_valence_elf_in_gui(context, qapp, monkeypatch):
+    """ECP files without EDF core densities are still labelled as valence ELF in GUI."""
+    import numpy as np
+
+    from elf_analyzer import gui
+
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    path = os.path.join(FOLDER, "gaussian_hi_lanl2dz.wfx")
+    real_read = gui.read_wfn
+
+    def read_ecp_no_edf(p):
+        wfn = real_read(p)
+        wfn.core_centers = np.zeros(0, dtype=int)
+        wfn.core_exponents = np.zeros(0)
+        wfn.core_coefficients = np.zeros(0)
+        return wfn
+
+    monkeypatch.setattr(gui, "read_wfn", read_ecp_no_edf)
+    assert window.load_file(path)
+    assert "valence ELF (ECP core absent)" in window.file_label.text()
+    assert "valence ELF" in window.status.text()
+
+    window.open_slice()
+    assert "valence ELF" in window._slice.windowTitle()
+    window.close()
+
+
+def test_unresolved_open_shell_rejected_in_gui(context, qapp, monkeypatch):
+    """Open-shell files with unresolved spins are rejected cleanly in load_file()."""
+    from elf_analyzer import gui
+
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    real_read = gui.read_wfn
+
+    def read_unresolved(p):
+        wfn = real_read(p)
+        wfn.energies = None
+        return wfn
+
+    errors = []
+    monkeypatch.setattr(gui, "read_wfn", read_unresolved)
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox, "critical", lambda *a, **k: errors.append(a)
+    )
+    assert not window.load_file(os.path.join(FOLDER, "ch2_triplet.wfn"))
+    assert len(errors) == 1
+    assert "unresolved alpha/beta spins" in errors[0][2]
+    assert window.wfn is None
     window.close()

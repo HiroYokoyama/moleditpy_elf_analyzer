@@ -39,6 +39,7 @@ _HOST_MARKS = {
     "move_selected_atoms_highlight",
 }
 _SAME_ATOM = 0.01  # Angstrom
+_DETACHED_WORKERS: set[QThread] = set()
 
 
 def discard(window):
@@ -58,10 +59,13 @@ def build_molecule(wfn):
     mol = Chem.RWMol()
     table = Chem.GetPeriodicTable()
     for symbol in wfn.symbols:
-        try:
-            atomic_num = table.GetAtomicNumber(symbol)
-        except RuntimeError:
-            atomic_num = 0
+        if symbol in ("D", "T"):
+            atomic_num = 1
+        else:
+            try:
+                atomic_num = table.GetAtomicNumber(symbol)
+            except RuntimeError:
+                atomic_num = 0
         mol.AddAtom(Chem.Atom(atomic_num))
     conf = Chem.Conformer(len(wfn.symbols))
     for i, pos in enumerate(wfn.coords * BOHR_TO_ANGSTROM):
@@ -333,7 +337,23 @@ class ElfDialog(QDialog):
         self.slice_button.setEnabled(True)
         self.cube_button.setEnabled(False)
         shell_kind = "open-shell" if elf.is_open_shell(wfn) else "closed-shell"
-        core_note = ", valence ELF (EDF core excluded)" if len(wfn.core_centers) else ""
+        has_edf = len(wfn.core_centers) > 0
+        has_ecp = has_edf or bool(wfn.missing_cores())
+        if has_edf:
+            core_note = ", valence ELF (EDF core excluded)"
+            status_note = (
+                " This file has an EDF core, so ELF is the valence ELF"
+                " (EDF core excluded)."
+            )
+        elif has_ecp:
+            core_note = ", valence ELF (ECP core absent)"
+            status_note = (
+                " This file uses an ECP without core densities, so ELF is the"
+                " valence ELF."
+            )
+        else:
+            core_note = ""
+            status_note = ""
         self.file_label.setText(
             f"{os.path.basename(path)} ({len(wfn.symbols)} atoms, "
             f"{wfn.all_electrons:g} e⁻, {shell_kind}{core_note})"
@@ -342,12 +362,7 @@ class ElfDialog(QDialog):
         self.show_molecule(expected)
         self.status.setText(
             "Press Calculate ELF Grid for 3D isosurfaces or open 2D Plane Slice."
-            + (
-                " This file has an EDF core, so ELF is the valence ELF"
-                " (EDF core excluded)."
-                if len(wfn.core_centers)
-                else ""
-            )
+            + status_note
         )
         return True
 
@@ -468,11 +483,12 @@ class ElfDialog(QDialog):
         self.cube_button.setEnabled(True)
         nx, ny, nz = grid.shape
         mode = "open-shell" if grid.open_shell else "closed-shell"
-        core_note = (
-            " Valence ELF (EDF core excluded)."
-            if self.wfn is not None and len(self.wfn.core_centers)
-            else ""
-        )
+        if self.wfn is not None and len(self.wfn.core_centers):
+            core_note = " Valence ELF (EDF core excluded)."
+        elif grid.valence_elf:
+            core_note = " Valence ELF (ECP core absent)."
+        else:
+            core_note = ""
         self.status.setText(
             f"Done ({mode}): {nx} × {ny} × {nz} grid ({grid.n_points:,} points, "
             f"spacing {grid.spacing:.2f} bohr).{core_note}"
@@ -509,6 +525,14 @@ class ElfDialog(QDialog):
             self._worker = None
             if finished:
                 worker.deleteLater()
+            else:
+                worker.setParent(None)
+                _DETACHED_WORKERS.add(worker)
+                worker.finished.connect(lambda w=worker: _DETACHED_WORKERS.discard(w))
+                worker.finished.connect(worker.deleteLater)
+                if not worker.isRunning():
+                    _DETACHED_WORKERS.discard(worker)
+                    worker.deleteLater()
             self.progress.setVisible(False)
             self.open_button.setEnabled(True)
             self.calc_button.setEnabled(self.wfn is not None)
@@ -517,8 +541,11 @@ class ElfDialog(QDialog):
     def clear_overlay(self):
         plotter = self.context.plotter
         if plotter is not None:
-            plotter.remove_actor(_OVERLAY, render=False)
-            plotter.render()
+            try:
+                plotter.remove_actor(_OVERLAY, render=False)
+                plotter.render()
+            except RuntimeError:
+                pass
 
     def draw(self):
         plotter = self.context.plotter
@@ -558,7 +585,12 @@ class ElfDialog(QDialog):
 
     def close_slice(self):
         if self._slice is not None:
-            self._slice.close()
+            try:
+                self._slice.close()
+                self._slice.wfn = None
+                self._slice.elf_slice = None
+            except RuntimeError:
+                self._slice = None
 
     def export_cube(self):
         if self.wfn is None or self.grid is None:
@@ -587,7 +619,7 @@ class ElfDialog(QDialog):
         self.status.setText(f"Exported cube file: {os.path.basename(path)}")
 
     def state_for_project(self):
-        if not self.path or not self.is_shown():
+        if not self.isVisible() or not self.path or not self.is_shown():
             return {}
         return {
             "wfn": self.path,
@@ -638,6 +670,9 @@ class ElfDialog(QDialog):
     def restore(self, path, options=None):
         self._stop_worker()
         expected = self.context.current_molecule
+        if expected is None:
+            self.status.setText("No molecule loaded; skipped restoring ELF session.")
+            return False
         if not self.load_file(path, expected=expected):
             return False
         if isinstance(options, dict):
@@ -645,9 +680,22 @@ class ElfDialog(QDialog):
             self._sync_controls_from_settings()
         return True
 
-    def closeEvent(self, event):
+    def _cleanup_on_close(self):
         self._stop_worker()
         self.close_slice()
         self.timer.stop()
         self.clear_overlay()
+        self.grid = None
+        self.wfn = None
+        self.path = ""
+        self._molecule = None
+        self._molecule_actors = {}
+        self._tracked_host = False
+
+    def reject(self):
+        self._cleanup_on_close()
+        super().reject()
+
+    def closeEvent(self, event):
+        self._cleanup_on_close()
         super().closeEvent(event)
