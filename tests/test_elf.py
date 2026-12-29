@@ -15,6 +15,13 @@ def load(name):
     return read_wfn(os.path.join(FOLDER, name))
 
 
+def test_capital_label_of_an_ecp_atom_from_gamess():
+    """GAMESS, BiH3, RHF/SBKJC: "BI" with charge 5 is bismuth, not boron."""
+    wfn = load("gamess_bih3_sbkjc.wfn")
+    assert wfn.symbols == ["Bi", "H", "H", "H"]
+    assert wfn.missing_cores() == [0]
+
+
 def test_single_orbital_heh_analytical_elf_is_unity():
     """For a 2-electron closed-shell system (1 spatial MO), D = 0 so ELF = 1.0."""
     wfn = load("heh_sto.wfn")
