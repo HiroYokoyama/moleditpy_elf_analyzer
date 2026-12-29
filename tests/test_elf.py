@@ -509,6 +509,27 @@ def test_isosurface_masks_asymptotic_vacuum_shells():
     assert masked_dist.max() < 3.0
 
 
+def test_isosurface_taubin_smoothing_preserves_volume_and_isovalue():
+    """Taubin-smoothed ELF isosurface preserves enclosed volume and stays near target isovalue."""
+    pytest.importorskip("pyvista")
+    from elf_analyzer.wavefunction import BOHR_TO_ANGSTROM
+
+    wfn = load("h2o_631gd.wfn")
+    grid = elf.compute_grid(wfn, spacing=0.25, margin=2.0)
+    assert grid is not None
+
+    raw = elf.isosurface_mesh(grid, isovalue=0.80, smooth=False)
+    smoothed = elf.isosurface_mesh(grid, isovalue=0.80, smooth=True)
+    assert raw is not None and smoothed is not None
+
+    # Volume-preserving smoothing avoids the >6% shrinkage of Laplacian smoothing
+    assert smoothed.volume == pytest.approx(raw.volume, rel=0.02)
+
+    _, elf_at_verts = elf.evaluate_points(wfn, smoothed.points / BOHR_TO_ANGSTROM)
+    assert abs(float(elf_at_verts.mean()) - 0.80) < 0.01
+    assert float(np.abs(elf_at_verts - 0.80).mean()) < 0.012
+
+
 def test_unresolved_open_shell_rejected():
     """Open-shell wavefunctions with unresolved spins must not silently run as closed-shell."""
     # 1. Open-shell .wfx with multiplicity > 1 and spin types all "ab"

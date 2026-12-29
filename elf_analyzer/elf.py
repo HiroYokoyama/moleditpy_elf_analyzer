@@ -406,7 +406,7 @@ def isosurface_mesh(grid, isovalue=0.80, smooth=True, rho_cutoff=SURFACE_RHO_CUT
     if surf.n_points == 0:
         return None
     if smooth and surf.n_cells > 0:
-        surf = surf.smooth(n_iter=15, relaxation_factor=0.1)
+        surf = surf.smooth_taubin(n_iter=15, pass_band=0.1)
     return surf
 
 
