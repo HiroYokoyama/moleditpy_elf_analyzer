@@ -35,9 +35,15 @@ RHO_CUTOFF = 1e-10
 #: to keep it; lower-density disconnected shells are asymptotic vacuum tails.
 SURFACE_RHO_CUTOFF = 1e-4
 _SPIN_RHO_MIN = 1e-15
+#: Said wherever a slice is shown or exported whose atoms do not fix the plane.
+ARBITRARY_PLANE = "The atoms lie on a line; the plane through it was chosen freely."
 _IN_PLANE = 1.0  # bohr; atoms within this distance are included in auto slice limits
 _COLLINEAR = 0.02
 _CHUNK = 4096
+#: Points times primitives evaluated at once by one thread; bounds its memory.
+_CHUNK_VALUES = 1_000_000
+#: Relaxed post-HF densities have natural occupations slightly below zero.
+_LOWEST_OCCUPATION = -0.1
 _THREADS = min(4, max(1, os.cpu_count() or 1))
 #: Upper bound on 3D grid points. The grid retains two float64 arrays
 #: (rho, elf) = 16 bytes/point, so 32M points retain ~512 MB; slab
@@ -57,12 +63,26 @@ def has_ecp(wfn):
     return bool(len(wfn.core_centers)) or bool(wfn.missing_cores())
 
 
+def _is_paired(wfn):
+    """Return True if every orbital of *wfn* is marked as shared by both spins."""
+    if wfn.spins is None or any(spin != "ab" for spin in wfn.spins):
+        return False
+    if wfn.multiplicity not in (None, 1):
+        return False
+    alpha, beta = wfn.alpha_electrons, wfn.beta_electrons
+    if alpha is not None and beta is not None and abs(alpha - beta) > 1e-3:
+        return False
+    total = wfn.electrons
+    return not (abs(total - round(total)) < 0.05 and round(total) % 2 == 1)
+
+
 def has_unresolved_open_shell(wfn):
     """Return True if *wfn* appears open-shell but alpha/beta spins are unresolved."""
     if wfn.spin_occupations() is not None:
         return False
     if wfn.spins is not None:
-        return True
+        # spin_occupations() gives up on any negative natural occupation.
+        return not ((wfn.occupations < 0).any() and _is_paired(wfn))
     if wfn.multiplicity not in (None, 1):
         return True
     if (
@@ -110,7 +130,7 @@ def validate_wavefunction(wfn):
             raise WfnError(f"The {name} of the file are not finite numbers.")
     if (wfn.exponents <= 0).any():
         raise WfnError("The file has a Gaussian exponent that is not positive.")
-    if (wfn.occupations < 0).any():
+    if (wfn.occupations < _LOWEST_OCCUPATION).any():
         raise WfnError("The file has a negative orbital occupation.")
     if (wfn.core_exponents <= 0).any():
         raise WfnError("The file has a core-density exponent that is not positive.")
@@ -245,6 +265,7 @@ def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None, _cancelled=N
         spin_polarized is True or not np.allclose(spin_occ[0], spin_occ[1], atol=1e-6)
     )
     has_core = len(wfn.core_centers) > 0
+    chunk = min(chunk, max(1, _CHUNK_VALUES // max(1, len(wfn.exponents))))
 
     rho_out = np.empty(n, dtype=float)
     elf_out = np.empty(n, dtype=float)
@@ -626,6 +647,8 @@ def slice_to_csv(elf_slice, source_name=""):
             out.write("# Valence ELF (EDF core excluded); rho includes the core.\n")
         else:
             out.write("# Valence ELF (ECP core absent).\n")
+    if elf_slice.plane.arbitrary:
+        out.write(f"# {ARBITRARY_PLANE}\n")
     writer = csv.writer(out, lineterminator="\n")
     writer.writerow(
         [

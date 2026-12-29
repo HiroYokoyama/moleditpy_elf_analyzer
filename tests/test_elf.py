@@ -835,3 +835,84 @@ def test_write_cube_element_labeled_ghost_atom_writes_zero_atomic_number(tmp_pat
     atom_lines = [line.split() for line in lines[6:9]]
     assert [int(row[0]) for row in atom_lines] == [8, 1, 0]
     assert float(atom_lines[2][1]) == pytest.approx(0.0)
+
+
+def _mp2():
+    return read_wfn(os.path.join(FOLDER, "gaussian_h2o_mp2.wfn"))
+
+
+def test_relaxed_mp2_natural_orbitals_use_the_closed_shell_formula():
+    """Slightly negative occupations of a relaxed density are used as they are."""
+    wfn = elf.validate_wavefunction(_mp2())
+    assert wfn.occupations.min() == pytest.approx(-0.0004511)
+    assert not elf.is_open_shell(wfn)
+
+    points = np.random.default_rng(3).uniform(-4.0, 4.0, (400, 3))
+    phi, *first = wfn._orbitals(points, 1)
+    occ = wfn.occupations
+    rho = (phi**2) @ occ
+    grad = np.stack([2 * (phi * d) @ occ for d in first], axis=1)
+    tau = 0.5 * sum(d**2 for d in first) @ occ
+    excess = tau - (grad**2).sum(axis=1) / (8 * rho)
+    expected = 1 / (1 + (excess / (elf.C_F_CLOSED * rho ** (5 / 3))) ** 2)
+    found_rho, found = elf.evaluate_points(wfn, points)
+    assert (excess > 0).all() and (rho > elf.RHO_CUTOFF).all()
+    assert found_rho == pytest.approx(rho, rel=1e-10)
+    assert found == pytest.approx(expected, abs=1e-9)
+    clipped = (phi**2) @ np.maximum(occ, 0)
+    assert abs(clipped - rho).max() > 1e-6
+
+    # The same orbitals with the spin types of a .wfx file.
+    wfn.spins = ["ab"] * len(occ)
+    wfn.alpha_electrons = wfn.beta_electrons = 5.0
+    wfn.multiplicity = 1
+    elf.validate_wavefunction(wfn)
+    assert (elf.evaluate_points(wfn, points)[1] == found).all()
+
+
+def test_negative_occupations_do_not_hide_an_open_shell():
+    wfn = _mp2()
+    wfn.occupations[-1] = -0.11
+    with pytest.raises(WfnError, match="negative orbital occupation"):
+        elf.validate_wavefunction(wfn)
+
+    triplet = _mp2()
+    triplet.occupations[4:6] = 0.99, 0.98
+    doublet = _mp2()
+    doublet.occupations[4] = 0.96
+    shared = _mp2()
+    shared.spins, shared.multiplicity = ["ab"] * len(shared.occupations), 3
+    split = _mp2()
+    split.spins = ["a", "b"] * (len(split.occupations) // 2)
+    for wfn in (triplet, doublet, shared, split):
+        with pytest.raises(WfnError, match="unresolved"):
+            elf.validate_wavefunction(wfn)
+        with pytest.raises(ValueError, match="unresolved"):
+            elf.evaluate_points(wfn, [[0.0, 0.0, 0.0]])
+
+
+def test_evaluation_chunk_shrinks_with_the_number_of_primitives(monkeypatch):
+    """The memory of a thread must not grow with the size of the basis."""
+    wfn = read_wfn(os.path.join(FOLDER, "cubane.wfn"))
+    points = np.random.default_rng(1).uniform(-5.0, 5.0, (300, 3))
+    expected = elf.evaluate_points(wfn, points)
+    sizes = []
+    original = wfn._fast_terms
+
+    def recorded(part, curved):
+        sizes.append(len(part))
+        return original(part, curved)
+
+    monkeypatch.setattr(wfn, "_fast_terms", recorded)
+    monkeypatch.setattr(elf, "_CHUNK_VALUES", 64 * len(wfn.exponents))
+    found = elf.evaluate_points(wfn, points)
+    assert max(sizes) == 64 and sum(sizes) == len(points)
+    assert np.allclose(found, expected, rtol=1e-12, atol=1e-14)
+
+
+def test_csv_says_when_the_atoms_do_not_fix_the_plane():
+    wfn = read_wfn(os.path.join(FOLDER, "benzene.wfn"))
+    for atoms, on_a_line in (((0, 1, 6), True), ((0, 2, 4), False)):
+        plane = elf.plane_through_atoms(wfn.coords, *atoms)
+        text = elf.slice_to_csv(elf.evaluate_plane(wfn, plane, size=5))
+        assert (f"# {elf.ARBITRARY_PLANE}\n" in text) is on_a_line
