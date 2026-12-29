@@ -50,6 +50,7 @@ class SliceWindow(QDialog):
         self.wfn = None
         self.source_name = ""
         self.elf_slice = None
+        self.refresh = None  # called before a calculation; True if it replaces it
 
         layout = QVBoxLayout(self)
 
@@ -241,6 +242,10 @@ class SliceWindow(QDialog):
         if self.wfn is None:
             return
         self._emit_settings()
+        if self.refresh is not None and self.refresh():
+            if self.elf_slice is None:
+                self.redraw()  # no map rather than that of the old file
+            return
         plane, chosen = self._current_plane()
         self.elf_slice = elf.evaluate_plane(
             self.wfn,
