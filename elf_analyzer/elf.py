@@ -71,6 +71,8 @@ def has_unresolved_open_shell(wfn):
     total = wfn.electrons
     if abs(total - round(total)) < 0.05 and round(total) % 2 == 1:
         return True
+    if wfn.multiplicity == 1:
+        return False
     occ = wfn.occupations
     return bool(len(occ) and (np.abs(occ - 1.0) < 0.1).any())
 

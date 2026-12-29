@@ -563,6 +563,17 @@ def test_unresolved_open_shell_rejected():
     )
     assert np.isfinite(rho).all() and np.isfinite(vals).all()
 
+    # Explicit closed-shell singlet NO .wfx (multiplicity == 1, occ = [2.0, 1.0, 1.0])
+    wfn_singlet_no = load("h2o_631gd.wfn")
+    wfn_singlet_no.multiplicity = 1
+    wfn_singlet_no.occupations = np.array([2.0, 1.0, 1.0])
+    wfn_singlet_no.coefficients = wfn_singlet_no.coefficients[:3].copy()
+    assert wfn_singlet_no.spin_occupations() is None
+    assert not elf.has_unresolved_open_shell(wfn_singlet_no)
+    assert elf.validate_wavefunction(wfn_singlet_no) is wfn_singlet_no
+    rho_s, vals_s = elf.evaluate_points(wfn_singlet_no, [[0.0, 0.0, 0.0]])
+    assert np.isfinite(rho_s).all() and np.all((vals_s >= 0.0) & (vals_s <= 1.0))
+
 
 def test_coordinate_plane_xz_offset_shifts_along_plus_y():
     """XZ plane keeps X horizontal, Z vertical, and shifts along +Y for positive offset."""

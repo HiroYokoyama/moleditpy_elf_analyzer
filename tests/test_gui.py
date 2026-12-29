@@ -1,7 +1,6 @@
 """Headless GUI and host-integration tests for the ELF Analyzer plugin."""
 
 import os
-import sys
 from unittest.mock import MagicMock
 
 import pytest
@@ -11,19 +10,6 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 QtWidgets = pytest.importorskip("PySide6.QtWidgets")
 pytest.importorskip("rdkit")
 pv = pytest.importorskip("pyvista")
-
-# If pytest-qt preloaded PyQt6 (e.g. PYTEST_QT_API=pyqt6 in the environment)
-# before this PySide6 test module loaded, ensure matplotlib's Qt backend binds
-# to PySide6 on its initial import so FigureCanvas/NavigationToolbar match QDialog.
-if (
-    "matplotlib.backends.qt_compat" not in sys.modules
-    and "PyQt6.QtCore" in sys.modules
-):
-    _saved_pyqt6_core = sys.modules.pop("PyQt6.QtCore")
-    try:
-        import matplotlib.backends.backend_qtagg  # noqa: F401
-    finally:
-        sys.modules["PyQt6.QtCore"] = _saved_pyqt6_core
 
 from rdkit import Chem
 
