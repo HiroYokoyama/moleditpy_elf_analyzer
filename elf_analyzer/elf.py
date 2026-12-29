@@ -31,7 +31,8 @@ C_F_CLOSED = 0.3 * (3.0 * np.pi**2) ** (2.0 / 3.0)
 C_F_OPEN = 0.3 * (6.0 * np.pi**2) ** (2.0 / 3.0)
 #: Density cutoff below which ELF is set to 0.0 (matching Multiwfn).
 RHO_CUTOFF = 1e-10
-#: Density cutoff for masking asymptotic vacuum-tail ELF shells in visualizations.
+#: Minimum peak electron density required on a 3D isosurface component
+#: to keep it; lower-density disconnected shells are asymptotic vacuum tails.
 SURFACE_RHO_CUTOFF = 1e-4
 _SPIN_RHO_MIN = 1e-15
 _IN_PLANE = 1.0  # bohr; atoms within this distance are included in auto slice limits
@@ -60,6 +61,8 @@ def has_unresolved_open_shell(wfn):
     """Return True if *wfn* appears open-shell but alpha/beta spins are unresolved."""
     if wfn.spin_occupations() is not None:
         return False
+    if wfn.spins is not None:
+        return True
     if wfn.multiplicity not in (None, 1):
         return True
     if (
@@ -71,10 +74,15 @@ def has_unresolved_open_shell(wfn):
     total = wfn.electrons
     if abs(total - round(total)) < 0.05 and round(total) % 2 == 1:
         return True
-    if wfn.multiplicity == 1:
-        return False
     occ = wfn.occupations
-    return bool(len(occ) and (np.abs(occ - 1.0) < 0.1).any())
+    full = occ > 1e-6
+    if wfn.multiplicity == 1:
+        return bool(
+            full.any()
+            and occ[full].max() <= 1.0 + 1e-6
+            and (np.abs(occ[full] - 1.0) < 0.1).any()
+        )
+    return bool(full.any() and (np.abs(occ[full] - 1.0) < 0.1).any())
 
 
 def validate_wavefunction(wfn):
@@ -385,10 +393,16 @@ def compute_grid(wfn, spacing=0.20, margin=3.0, progress=None, cancelled=None):
 def isosurface_mesh(grid, isovalue=0.80, smooth=True, rho_cutoff=SURFACE_RHO_CUTOFF):
     """Build a PyVista PolyData ELF isosurface in Angstrom.
 
-    Voxels with density below *rho_cutoff* are masked to 0.0 before contouring
-    to avoid spurious asymptotic vacuum-tail ELF shells at large grid margins.
+    Contours the unmasked ELF field so outer valence basins (such as C-H) are
+    not clipped by a hard density step, then drops any disconnected surface
+    component whose peak electron density is below *rho_cutoff* to suppress
+    spurious asymptotic vacuum-tail shells at large grid margins.
     Returns None if the isosurface is empty.
     """
+    if not math.isfinite(isovalue):
+        raise ValueError("ELF isovalue must be finite.")
+    if not math.isfinite(rho_cutoff):
+        raise ValueError("Density cutoff must be finite.")
     import pyvista as pv
 
     vol = pv.ImageData(
@@ -396,15 +410,33 @@ def isosurface_mesh(grid, isovalue=0.80, smooth=True, rho_cutoff=SURFACE_RHO_CUT
         spacing=(grid.spacing * BOHR_TO_ANGSTROM,) * 3,
         origin=tuple(grid.origin * BOHR_TO_ANGSTROM),
     )
-    elf_field = (
-        np.where(grid.rho >= rho_cutoff, grid.elf, 0.0)
-        if rho_cutoff > 0.0
-        else grid.elf
-    )
-    vol.point_data["elf"] = elf_field.ravel(order="F")
+    vol.point_data["elf"] = grid.elf.ravel(order="F")
+    if rho_cutoff > 0.0:
+        vol.point_data["rho"] = grid.rho.ravel(order="F")
     surf = vol.contour([float(isovalue)], scalars="elf")
     if surf.n_points == 0:
         return None
+    if rho_cutoff > 0.0 and surf.n_cells > 0:
+        conn = surf.connectivity()
+        rids = np.asarray(conn.point_data["RegionId"], dtype=int)
+        rhos = np.asarray(conn.point_data["rho"], dtype=float)
+        if rids.size:
+            n_regions = int(rids.max()) + 1
+            max_rho = np.full(n_regions, -np.inf, dtype=float)
+            np.maximum.at(max_rho, rids, rhos)
+            keep_ids = np.flatnonzero(max_rho >= rho_cutoff)
+            if len(keep_ids) == 0:
+                return None
+            if len(keep_ids) < n_regions:
+                cell_rids = np.asarray(conn.cell_data["RegionId"], dtype=int)
+                surf = conn.remove_cells(~np.isin(cell_rids, keep_ids))
+                if surf.n_points == 0:
+                    return None
+        surf.point_data.pop("RegionId", None)
+        surf.point_data.pop("rho", None)
+        surf.cell_data.pop("RegionId", None)
+        if "elf" in surf.point_data:
+            surf.set_active_scalars("elf", preference="point")
     if smooth and surf.n_cells > 0:
         surf = surf.smooth_taubin(n_iter=15, pass_band=0.1)
     return surf
@@ -426,6 +458,8 @@ def _sine(a, b, c):
 
 def plane_through(a, b, c, offset=0.0):
     """Plane through three 3D points (bohr), shifted by *offset* along its normal."""
+    if not math.isfinite(offset):
+        raise ValueError("Plane offset must be finite.")
     a, b, c = (np.asarray(x, dtype=float) for x in (a, b, c))
     ab = b - a
     ac = c - a
@@ -456,6 +490,8 @@ def plane_through_atoms(coords, idx_a, idx_b, idx_c, offset=0.0):
 
 def coordinate_plane(coords, plane_name="XY", offset=0.0):
     """Coordinate plane ('XY', 'XZ', or 'YZ') through the molecular center + *offset*."""
+    if not math.isfinite(offset):
+        raise ValueError("Plane offset must be finite.")
     key = plane_name.upper()
     axes = {
         "XY": (
@@ -502,7 +538,7 @@ def plane_axes(coords, plane, margin=3.0, size=120, chosen_atoms=None):
     """Uniform in-plane axes (a1, a2) in bohr covering atoms near *plane* + *margin*."""
     if not math.isfinite(margin) or margin < 0:
         raise ValueError("Slice margin must be non-negative.")
-    if size < 2:
+    if isinstance(size, bool) or not isinstance(size, (int, np.integer)) or size < 2:
         raise ValueError("Slice grid size must be at least 2.")
     flat = plane.project(coords)
     inside = np.abs(flat[:, 2]) < _IN_PLANE
@@ -658,9 +694,14 @@ def write_cube(path, wfn, grid):
         handle.write(f"{ny:5d}{0.0:12.6f}{spacing:12.6f}{0.0:12.6f}\n")
         handle.write(f"{nz:5d}{0.0:12.6f}{0.0:12.6f}{spacing:12.6f}\n")
         for sym, charge, (x, y, z) in zip(wfn.symbols, charges, coords):
-            atomic_num = _ELEMENT_NUMBERS.get(sym, round(float(charge)))
+            charge_val = float(charge)
+            atomic_num = (
+                0
+                if charge_val <= 0.0
+                else _ELEMENT_NUMBERS.get(sym, round(charge_val))
+            )
             handle.write(
-                f"{atomic_num:5d}{float(charge):12.6f}{x:12.6f}{y:12.6f}{z:12.6f}\n"
+                f"{atomic_num:5d}{charge_val:12.6f}{x:12.6f}{y:12.6f}{z:12.6f}\n"
             )
         elf_vals = np.asarray(grid.elf, dtype=float)
         for ix in range(nx):

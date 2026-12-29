@@ -700,3 +700,138 @@ def test_compute_grid_cancellation_mid_slab_and_nonblocking_shutdown(monkeypatch
     )
     assert result is None
     assert shutdown_calls == [(False, True)]
+
+
+def test_broken_symmetry_singlet_and_unresolved_singlet_wfx_rejected():
+    """Broken-symmetry UHF singlets and conflicting multiplicity=1 .wfx spins are rejected."""
+    from elf_analyzer.wavefunction import Wavefunction
+
+    # 2-electron stretched H2 BS-UHF singlet with unknown spins
+    w_bs2 = Wavefunction(
+        symbols=["H", "H"],
+        coords=[[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]],
+        charges=[1.0, 1.0],
+        centers=[0, 1],
+        types=[1, 1],
+        exponents=[0.5, 0.5],
+        coefficients=[[1.0, 0.0], [0.0, 1.0]],
+        occ=[1.0, 1.0],
+    )
+    w_bs2.multiplicity = 1
+    w_bs2.alpha_electrons = 1.0
+    w_bs2.beta_electrons = 1.0
+    w_bs2.spins = ["?", "?"]
+    assert w_bs2.spin_occupations() is None
+    assert elf.has_unresolved_open_shell(w_bs2)
+    with pytest.raises(WfnError, match="unresolved alpha/beta spins"):
+        elf.validate_wavefunction(w_bs2)
+    with pytest.raises(ValueError, match="unresolved alpha/beta spins"):
+        elf.evaluate_points(w_bs2, [[1.5, 0.0, 0.0]])
+
+    # Same 2e BS-UHF singlet without spins or energies
+    w_bs2.spins = None
+    w_bs2.energies = None
+    assert w_bs2.spin_occupations() is None
+    assert elf.has_unresolved_open_shell(w_bs2)
+
+    # Once spins are known, it evaluates spin-polarized ELF cleanly (unity everywhere for 1a+1b)
+    w_bs2.spins = ["a", "b"]
+    assert not elf.has_unresolved_open_shell(w_bs2)
+    _, elf_true = elf.evaluate_points(w_bs2, [[1.5, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    assert np.allclose(elf_true, 1.0, atol=1e-12)
+
+    # 4-electron BS-UHF singlet (all singly occupied, no spins/energies)
+    w_bs4 = load("h2o_631gd.wfn")
+    w_bs4.multiplicity = 1
+    w_bs4.alpha_electrons = 2.0
+    w_bs4.beta_electrons = 2.0
+    w_bs4.occupations = np.array([1.0, 1.0, 1.0, 1.0])
+    w_bs4.coefficients = w_bs4.coefficients[:4].copy()
+    w_bs4.energies = None
+    w_bs4.spins = None
+    assert w_bs4.spin_occupations() is None
+    assert elf.has_unresolved_open_shell(w_bs4)
+
+    # .wfx with multiplicity=1 but spins conflicting with alpha/beta electron counts
+    w_conflict = load("h2o_631gd.wfn")
+    w_conflict.multiplicity = 1
+    w_conflict.alpha_electrons = 5.0
+    w_conflict.beta_electrons = 5.0
+    w_conflict.spins = ["a", "a", "a", "b", "b"]
+    assert w_conflict.spin_occupations() is None
+    assert elf.has_unresolved_open_shell(w_conflict)
+
+    # Genuine closed-shell fractional singlet NOs (with core occ ~ 2.0) stay accepted
+    w_no = load("h2o_631gd.wfn")
+    w_no.multiplicity = 1
+    w_no.occupations = np.array([1.98, 1.97, 1.96, 1.02, 0.98])
+    w_no.spins = None
+    assert w_no.spin_occupations() is None
+    assert not elf.has_unresolved_open_shell(w_no)
+
+
+def test_isosurface_preserves_outer_ch_basins_without_cliff_caps():
+    """3D isosurface keeps full C-H valence basins without rho=1e-4 cliff artifacts."""
+    pytest.importorskip("pyvista")
+    from elf_analyzer.wavefunction import BOHR_TO_ANGSTROM
+
+    for fname in ("cubane.wfn", "benzene.wfn"):
+        wfn = load(fname)
+        grid = elf.compute_grid(wfn, spacing=0.25, margin=3.0)
+        assert grid is not None
+        mesh = elf.isosurface_mesh(grid, isovalue=0.80, smooth=False)
+        assert mesh is not None and mesh.n_points > 0
+        assert "RegionId" not in mesh.point_data
+        assert "RegionId" not in mesh.cell_data
+        pts_bohr = mesh.points / BOHR_TO_ANGSTROM
+        rho_v, elf_v = elf.evaluate_points(wfn, pts_bohr)
+        cliff = np.sum((rho_v < 1e-3) & (np.abs(elf_v - 0.80) > 0.05))
+        assert cliff == 0, fname
+
+    # Single-orbital HeH+ has ELF == 1 everywhere: no artificial rho=1e-4 sphere
+    w_heh = load("heh_sto.wfn")
+    grid_heh = elf.compute_grid(w_heh, spacing=0.35, margin=3.0)
+    assert grid_heh is not None
+    assert elf.isosurface_mesh(grid_heh, isovalue=0.80, smooth=False) is None
+
+
+def test_non_finite_plane_and_isosurface_parameters_rejected():
+    """Non-finite offsets, isovalues, density cutoffs, and invalid slice sizes raise ValueError."""
+    wfn = load("h2o_631gd.wfn")
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="offset"):
+            elf.plane_through([0, 0, 0], [1, 0, 0], [0, 1, 0], offset=bad)
+        with pytest.raises(ValueError, match="offset"):
+            elf.coordinate_plane(wfn.coords, "XY", offset=bad)
+        plane = elf.coordinate_plane(wfn.coords, "XY")
+        with pytest.raises(ValueError, match="size"):
+            elf.plane_axes(wfn.coords, plane, size=bad)
+        empty = elf.ElfGrid(
+            origin=np.zeros(3),
+            spacing=0.5,
+            rho=np.zeros((2, 2, 2)),
+            elf=np.zeros((2, 2, 2)),
+        )
+        with pytest.raises(ValueError, match="isovalue"):
+            elf.isosurface_mesh(empty, isovalue=bad)
+        with pytest.raises(ValueError, match="cutoff"):
+            elf.isosurface_mesh(empty, rho_cutoff=bad)
+
+
+def test_write_cube_element_labeled_ghost_atom_writes_zero_atomic_number(tmp_path):
+    """Element-labeled zero-charge ghost atoms must write Z=0 in Gaussian .cube files."""
+    wfn = load("h2o_631gd.wfn")
+    wfn.symbols = ["O", "H", "O"]
+    wfn.charges = np.array([8.0, 1.0, 0.0])
+    grid = elf.ElfGrid(
+        origin=np.zeros(3),
+        spacing=0.5,
+        rho=np.ones((2, 2, 2)),
+        elf=np.full((2, 2, 2), 0.5),
+    )
+    cube_path = tmp_path / "ghost.cube"
+    elf.write_cube(str(cube_path), wfn, grid)
+    lines = cube_path.read_text(encoding="utf-8").splitlines()
+    atom_lines = [line.split() for line in lines[6:9]]
+    assert [int(row[0]) for row in atom_lines] == [8, 1, 0]
+    assert float(atom_lines[2][1]) == pytest.approx(0.0)

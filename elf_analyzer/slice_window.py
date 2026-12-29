@@ -255,9 +255,7 @@ class SliceWindow(QDialog):
 
         u_ang = self.elf_slice.a1 * BOHR_TO_ANGSTROM
         v_ang = self.elf_slice.a2 * BOHR_TO_ANGSTROM
-        plot_elf = np.where(
-            self.elf_slice.rho >= elf.SURFACE_RHO_CUTOFF, self.elf_slice.elf, 0.0
-        )
+        plot_elf = self.elf_slice.elf
         levels = np.linspace(0.0, 1.0, 21)
         cf = ax.contourf(
             u_ang,
@@ -325,7 +323,8 @@ class SliceWindow(QDialog):
         self.canvas.draw_idle()
 
     def save_image(self):
-        if self.elf_slice is None:
+        elf_slice = self.elf_slice
+        if elf_slice is None:
             return
         path, _ = QFileDialog.getSaveFileName(
             self,
@@ -333,7 +332,7 @@ class SliceWindow(QDialog):
             "elf_slice.png",
             "PNG Image (*.png);;PDF Document (*.pdf);;SVG Image (*.svg)",
         )
-        if not path:
+        if not path or self.elf_slice is not elf_slice:
             return
         try:
             self.figure.savefig(path, dpi=self.options["slice_dpi"])
@@ -341,7 +340,8 @@ class SliceWindow(QDialog):
             QMessageBox.critical(self, "ELF Analyzer", f"Could not save image:\n{exc}")
 
     def export_csv(self):
-        if self.elf_slice is None:
+        elf_slice, source_name = self.elf_slice, self.source_name
+        if elf_slice is None:
             return
         path, _ = QFileDialog.getSaveFileName(
             self,
@@ -349,10 +349,10 @@ class SliceWindow(QDialog):
             "elf_slice.csv",
             "CSV Files (*.csv);;All Files (*)",
         )
-        if not path:
+        if not path or self.elf_slice is not elf_slice:
             return
         try:
-            text = elf.slice_to_csv(self.elf_slice, source_name=self.source_name)
+            text = elf.slice_to_csv(elf_slice, source_name=source_name)
             with open(path, "w", encoding="utf-8", newline="") as handle:
                 handle.write(text)
         except OSError as exc:

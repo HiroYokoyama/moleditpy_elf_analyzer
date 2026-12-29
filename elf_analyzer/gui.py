@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 
 import numpy as np
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
@@ -58,8 +59,10 @@ def build_molecule(wfn):
 
     mol = Chem.RWMol()
     table = Chem.GetPeriodicTable()
-    for symbol in wfn.symbols:
-        if symbol in ("D", "T"):
+    for symbol, charge in zip(wfn.symbols, wfn.charges):
+        if float(charge) <= 0.0:
+            atomic_num = 0
+        elif symbol in ("D", "T"):
             atomic_num = 1
         else:
             try:
@@ -123,21 +126,29 @@ class _GridWorker(QThread):
         self.wfn = wfn
         self.spacing = spacing
         self.margin = margin
+        self._cancel = threading.Event()
+
+    def requestInterruption(self):
+        self._cancel.set()
+        super().requestInterruption()
 
     def run(self):
+        cancel = self._cancel
         try:
             grid = elf.compute_grid(
                 self.wfn,
                 spacing=self.spacing,
                 margin=self.margin,
-                progress=lambda msg, frac: self.progressed.emit(msg, frac),
-                cancelled=self.isInterruptionRequested,
+                progress=lambda msg, frac: (
+                    None if cancel.is_set() else self.progressed.emit(msg, frac)
+                ),
+                cancelled=cancel.is_set,
             )
         except (ValueError, RuntimeError, ArithmeticError, MemoryError, OSError) as exc:
-            if not self.isInterruptionRequested():
+            if not cancel.is_set():
                 self.failed.emit(str(exc))
             return
-        if not self.isInterruptionRequested() and grid is not None:
+        if not cancel.is_set() and grid is not None:
             self.finished_grid.emit(grid)
 
 
@@ -312,6 +323,7 @@ class ElfDialog(QDialog):
             return True
         if not host.state_manager.check_unsaved_changes():
             return False
+        self._stop_worker()
         self.close_slice()
         self.clear_overlay()
         self.opening = True
@@ -322,7 +334,6 @@ class ElfDialog(QDialog):
         return True
 
     def load_file(self, path, expected=None):
-        self._stop_worker()
         try:
             wfn = elf.validate_wavefunction(read_wfn(path))
         except IndexError:
@@ -338,13 +349,14 @@ class ElfDialog(QDialog):
                 self, "ELF Analyzer", f"Could not read wavefunction:\n{exc}"
             )
             return False
-        if expected is None and not self._prepare_host_for_new_file():
-            return False
         if expected is not None and not same_geometry(build_molecule(wfn), expected):
             self.status.setText(
                 f"{os.path.basename(path)} does not match the project molecule."
             )
             return False
+        if expected is None and not self._prepare_host_for_new_file():
+            return False
+        self._stop_worker()
         self.close_slice()
         self.clear_overlay()
         self.wfn = wfn
@@ -610,7 +622,8 @@ class ElfDialog(QDialog):
                 self._slice = None
 
     def export_cube(self):
-        if self.wfn is None or self.grid is None:
+        wfn, grid = self.wfn, self.grid
+        if wfn is None or grid is None:
             return
         stem = os.path.splitext(os.path.basename(self.path))[0] if self.path else "elf"
         default = (
@@ -624,10 +637,10 @@ class ElfDialog(QDialog):
             default,
             "Gaussian Cube Files (*.cube *.cub);;All Files (*)",
         )
-        if not path:
+        if not path or self.wfn is not wfn or self.grid is not grid:
             return
         try:
-            elf.write_cube(path, self.wfn, self.grid)
+            elf.write_cube(path, wfn, grid)
         except OSError as exc:
             QMessageBox.critical(
                 self, "ELF Analyzer", f"Could not export cube file:\n{exc}"
@@ -685,7 +698,6 @@ class ElfDialog(QDialog):
                 ctrl.blockSignals(False)
 
     def restore(self, path, options=None):
-        self._stop_worker()
         expected = self.context.current_molecule
         if expected is None:
             self.status.setText("No molecule loaded; skipped restoring ELF session.")
