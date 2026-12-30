@@ -199,21 +199,27 @@ def test_stale_worker_signals_ignored_after_stop(context, qapp, monkeypatch):
     window.close()
 
 
-def test_zero_actor_host_tracking_and_redraw(context, qapp):
-    """Host tracking works even when the plotter starts with 0 actors."""
-    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
-    window = context.windows[plugin.WINDOW_ID]
-    assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
+def test_only_a_missing_surface_is_drawn_again(context, qapp, monkeypatch):
+    """The new actors of another analyzer are no redraw by the host."""
+    window = _calculated(context, qapp)
+    drawn = []
+    draw = window.draw
+    monkeypatch.setattr(window, "draw", lambda: (drawn.append(1), draw()))
+    for k in range(3):  # another analyzer that always draws anew
+        context.plotter.actors["fukui_surface"] = pv.Actor()
+        context.plotter.actors[f"qtaim_{k}"] = pv.Actor()
+        window.follow_host()
+    assert drawn == []
 
-    # Simulate host having 0 actors when noted, then later populating actors
-    context.plotter.actors.clear()
-    window.note_molecule_actors()
-    assert not window.host_has_redrawn()
-
-    context.plotter.actors["atoms"] = pv.Actor()
-    assert window.host_has_redrawn()
+    context.draw_molecule_3d(context.current_molecule)  # empties the plotter
     window.follow_host()
-    assert not window.host_has_redrawn()
+    window.follow_host()
+    assert drawn == [1] and "elf_surface" in context.plotter.actors
+
+    window.change_settings({"show_surface": False})
+    drawn.clear()
+    window.follow_host()
+    assert drawn == []
     window.close()
 
 
@@ -430,7 +436,7 @@ def test_open_window_and_clear_overlay_handle_deleted_objects(context, qapp):
 
 def test_stop_worker_detaches_thread_on_timeout(context, qapp):
     """A worker still running after wait() timeout is detached rather than aborted."""
-    from elf_analyzer import gui
+    from elf_analyzer import workers
 
     context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
@@ -458,11 +464,11 @@ def test_stop_worker_detaches_thread_on_timeout(context, qapp):
     assert window._worker is None
     fake_worker.requestInterruption.assert_called_once()
     fake_worker.setParent.assert_called_once_with(None)
-    assert fake_worker in gui._DETACHED_WORKERS
+    assert fake_worker in workers._DETACHED_WORKERS
     # Simulate late completion cleaning up the detached reference
     for cb in finished_callbacks:
         cb()
-    assert fake_worker not in gui._DETACHED_WORKERS
+    assert fake_worker not in workers._DETACHED_WORKERS
     fake_worker.deleteLater.assert_called()
     window.close()
 
@@ -810,6 +816,7 @@ def test_slice_atoms_and_display_options_survive_reopening_and_project(context, 
 def _copy(target, name="h2o_631gd.wfn"):
     with open(os.path.join(FOLDER, name), encoding="utf-8") as handle:
         target.write_text(handle.read(), encoding="utf-8")
+    return target
 
 
 def test_rewritten_file_is_read_again_for_grid_and_slice(context, qapp, tmp_path):
@@ -920,10 +927,408 @@ def test_status_says_when_electrons_are_missing(context, qapp, tmp_path):
 def test_status_says_when_the_box_cuts_the_surface(context, qapp):
     window = _opened(context, "cubane.wfn")
     window.spacing_spin.setValue(0.5)
+    window.margin_spin.setValue(3.0)
     window.start_calculation()
     assert window._worker.wait(30000)
     qapp.processEvents()
     assert "cut by the edge of the grid" in window.status.text()
     window.change_settings({"isovalue": 0.98})
     assert "cut by the edge" not in window.status.text()
+    window.close()
+
+
+def _calculated(context, qapp, name="h2o_631gd.wfn"):
+    window = _opened(context, name)
+    window.spacing_spin.setValue(0.5)
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    assert "elf_surface" in context.plotter.actors
+    return window
+
+
+class FakeHost:
+    """The parts of the main window that a new document needs, with its undo rules."""
+
+    def __init__(self, context):
+        self.context, self.is_xyz_derived = context, False
+        self.undo_stack, self.redo_stack = [None], []
+        self.has_unsaved_changes, self.asked, self.titles = False, 0, 0
+        self.edit_actions_manager = self.state_manager = self
+
+    def check_unsaved_changes(self):
+        self.asked += 1
+        return True
+
+    def clear_all(self, skip_check=False):
+        self.context._current_molecule = None
+        self.undo_stack, self.redo_stack = [None], []
+        self.context.project = None
+        for reset in self.context.resets:
+            reset()
+
+    def reset_history(self):
+        self.undo_stack, self.redo_stack = [], []
+        self.push_undo_state()
+
+    def push_undo_state(self):
+        self.undo_stack.append(self.context.current_molecule)
+        self.has_unsaved_changes = True
+
+    def set_has_unsaved_changes(self, value):
+        self.has_unsaved_changes = value
+
+    def update_window_title(self):
+        self.titles += 1
+
+
+def _with_host(context, monkeypatch):
+    host = FakeHost(context)
+    window = _opened(context, "h2o_631gd.wfn")  # a FakeHost is no parent for it
+    monkeypatch.setattr(context, "get_main_window", lambda: host)
+    return host, window
+
+
+MENU = "Analysis/Wavefunction/ELF Analyzer..."
+
+
+def test_undo_after_opening_keeps_the_molecule(context, qapp, monkeypatch):
+    host, window = _with_host(context, monkeypatch)
+    assert window.load_file(os.path.join(FOLDER, "benzene.wfn"))
+    assert host.undo_stack == [context.current_molecule]
+    assert context.current_molecule.GetNumAtoms() == 12
+    assert not host.has_unsaved_changes and host.titles == 1
+    window.close()
+
+
+def test_menu_loads_the_file_the_host_shows_now(context, qapp, monkeypatch, tmp_path):
+    """Another functional or charge: the same nuclei in another file."""
+    host, window = _with_host(context, monkeypatch)
+    window.spacing_spin.setValue(0.5)
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    grid = window.grid
+
+    other = _copy(tmp_path / "other.wfn")
+    shown = context.current_molecule
+    context.project = str(other)
+    window.follow_host()
+    assert "elf_surface" not in context.plotter.actors
+    assert "now shows other.wfn" in window.status.text()
+    assert "still holds h2o_631gd.wfn" in window.status.text()
+    assert window.grid is grid and context.save() == {}
+    window.start_calculation()
+    assert window._worker is None
+
+    # Saved as a project, the document is still that of the other file.
+    context.project = str(tmp_path / "work.pmeprj")
+    window.follow_host()
+    assert "elf_surface" not in context.plotter.actors
+
+    context.project = str(other)
+    host.has_unsaved_changes = True
+    context.menus[MENU]()
+    assert context.windows[plugin.WINDOW_ID] is window
+    assert window.path == str(other) and window.grid is None
+    assert context.current_molecule is shown and host.asked == 0
+    assert host.undo_stack == [shown] and host.has_unsaved_changes
+    window.follow_host()
+    assert "Press Calculate" in window.status.text()
+
+    # Steps the user can undo are not lost.
+    host.undo_stack = [None, shown]
+    context.project = str(_copy(tmp_path / "third.wfn"))
+    context.menus[MENU]()
+    assert window.path == context.project and host.undo_stack == [None, shown]
+    window.close()
+
+
+def test_saving_the_project_does_not_hide_the_surface(context, qapp, tmp_path):
+    window = _calculated(context, qapp)
+    for name in ("one.pmeprj", "two.pmeprj"):
+        context.project = str(tmp_path / name)
+        window.follow_host()
+        assert "elf_surface" in context.plotter.actors
+        assert context.save()["wfn"] == window.path
+    window.close()
+
+
+def test_moved_atoms_hide_the_surface_until_undo(context, qapp):
+    window = _calculated(context, qapp)
+    before, grid = context.current_molecule, window.grid
+    moved = Chem.Mol(before)
+    moved.GetConformer().SetAtomPosition(1, (3.0, 0.0, 0.0))
+    context.current_molecule = moved
+    window.follow_host()
+    assert "elf_surface" not in context.plotter.actors
+    assert "Undo brings it back" in window.status.text()
+    assert context.save() == {}
+    window.start_calculation()
+    assert window._worker is None
+
+    context.current_molecule = before
+    window.follow_host()
+    assert window.grid is grid and "elf_surface" in context.plotter.actors
+    assert "Done" in window.status.text()
+    window.close()
+
+
+def test_a_new_file_starts_without_the_plane_offset(context, qapp):
+    window = _opened(context, "benzene.wfn")
+    window.open_slice()
+    window._slice.size_spin.setValue(20)
+    window._slice.offset_spin.setValue(0.5)
+    window._slice.recompute()
+    assert "C1-C3-C5, offset +0.50 bohr" in window._slice.figure.axes[0].get_title()
+    state = json.loads(json.dumps(context.save()))
+    assert settings.load_settings()["slice_offset"] == 0.0
+
+    assert window.load_file(os.path.join(FOLDER, "cubane.wfn"))
+    window.open_slice()
+    assert window._slice.offset_spin.value() == 0.0
+    assert window._slice.elf_slice.plane.origin == pytest.approx(window.wfn.coords[0])
+    assert "C1-C3-C5, no offset" in window._slice.figure.axes[0].get_title()
+
+    assert window.load_file(state["wfn"])
+    assert window.restore(state["wfn"], state["options"])  # a project keeps its own
+    window.open_slice()
+    assert window._slice.offset_spin.value() == 0.5
+    window.close()
+
+
+def test_map_is_marked_when_its_controls_change(context, qapp):
+    window = _opened(context, "cubane.wfn")
+    window.open_slice()
+    view = window._slice
+    view.size_spin.setValue(20)
+    view.recompute()
+    assert view.note.text() == ""
+    for control, value in (
+        (view.offset_spin, 1.0),
+        (view.margin_spin, 5.0),
+        (view.size_spin, 30),
+    ):
+        old = control.value()
+        control.setValue(value)
+        assert "Out of date" in view.note.text()
+        assert "plane C1-C3-C5, no offset" in view.note.text()
+        control.setValue(old)
+        assert view.note.text() == ""
+    view.atom_combos[2].setCurrentIndex(8)
+    assert "Out of date" in view.note.text()
+    view.recompute()
+    assert view.note.text() == ""
+    assert view.elf_slice.label == "plane C1-C3-C9, no offset"
+    window.close()
+
+
+def test_large_map_is_calculated_beside_the_window(context, qapp, monkeypatch):
+    from elf_analyzer import slice_window
+
+    window = _opened(context, "h2o_631gd.wfn")
+    window.open_slice()
+    view = window._slice
+    first = view.elf_slice
+    monkeypatch.setattr(slice_window, "_DIRECT", 0)
+    view.size_spin.setValue(60)
+    view.recompute()
+    assert view._worker is not None and view.elf_slice is first
+    assert view.cancel_button.isEnabled()
+    view.cancel()
+    qapp.processEvents()
+    assert view._worker is None and view.elf_slice is first
+    assert "cancelled" in view.note.text() and "Out of date" in view.note.text()
+
+    view.recompute()
+    worker = view._worker
+    view.size_spin.setValue(50)  # changed while the map of 60 points is calculated
+    assert worker.wait(30000)
+    qapp.processEvents()
+    assert view._worker is None and max(view.elf_slice.elf.shape) == 60
+    assert "Out of date" in view.note.text()
+
+    view.recompute()
+    window.close()
+    assert view._worker is None and view.elf_slice is None
+
+
+def test_failed_map_is_reported(context, qapp, monkeypatch):
+    from elf_analyzer import elf, slice_window
+
+    window = _opened(context, "h2o_631gd.wfn")
+    window.open_slice()
+    monkeypatch.setattr(slice_window, "_DIRECT", 0)
+
+    def fail(*_args, **_kwargs):
+        raise MemoryError
+
+    monkeypatch.setattr(elf, "evaluate_plane", fail)
+    window._slice.recompute()
+    assert window._slice._worker.wait(30000)
+    qapp.processEvents()
+    assert "could not be calculated: MemoryError" in window._slice.note.text()
+    window.close()
+
+
+def test_files_get_the_ending_of_the_chosen_type(context, qapp, tmp_path, monkeypatch):
+    window = _opened(context, "h2o_631gd.wfn")
+    window.open_slice()
+    offered = []
+    answers = iter(
+        [
+            (str(tmp_path / "map"), "PDF Document (*.pdf)"),
+            (str(tmp_path / "map"), "PDF Document (*.pdf)"),
+            (str(tmp_path / "data"), "All Files (*)"),
+        ]
+    )
+
+    def dialog(_parent, _title, name, _filters):
+        offered.append(os.path.basename(name))
+        return next(answers)
+
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getSaveFileName", dialog)
+    asked = []
+
+    def question(*args):
+        asked.append(args[2])
+        return QtWidgets.QMessageBox.StandardButton.No
+
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", question)
+    window._slice.save_image()
+    path = tmp_path / "map.pdf"
+    assert path.read_bytes().startswith(b"%PDF")
+    path.write_text("kept")
+    window._slice.save_image()
+    assert asked == ["map.pdf exists already. Replace it?"]
+    assert path.read_text() == "kept"
+    window._slice.export_csv()
+    text = (tmp_path / "data.csv").read_text(encoding="utf-8")
+    assert "# Plane: plane O1-H2-H3, no offset" in text
+    assert offered[0] == "h2o_631gd_elf_slice.png"
+    assert offered[2] == "h2o_631gd_elf_slice.csv"
+    window.close()
+
+
+def test_exported_cube_names_what_the_view_leaves_out(
+    context, qapp, tmp_path, monkeypatch
+):
+    window = _calculated(context, qapp)
+    monkeypatch.setattr(
+        QtWidgets.QFileDialog,
+        "getSaveFileName",
+        lambda *a: (str(tmp_path / "w"), "Gaussian Cube Files (*.cube *.cub)"),
+    )
+    window.export_cube()
+    assert (tmp_path / "w.cube").is_file()
+    assert "densities below 0.0001" in window.status.text()
+    window.close()
+
+
+def test_failed_drawing_is_reported(context, qapp, monkeypatch):
+    from elf_analyzer import elf
+
+    window = _calculated(context, qapp)
+
+    def fail(*_args, **_kwargs):
+        raise MemoryError("Unable to allocate")
+
+    monkeypatch.setattr(elf, "isosurface_mesh", fail)
+    window.change_settings({"isovalue": 0.7})
+    assert "could not be drawn: Unable to allocate" in window.status.text()
+    window.close()
+
+
+def _open_project(context, qapp, state):
+    context.load(state)
+    for _ in range(3):
+        qapp.processEvents()
+
+
+def test_project_without_its_file_loses_nothing(context, qapp, tmp_path):
+    path = _copy(tmp_path / "w.wfn")
+    window = _opened(context, "h2o_631gd.wfn")
+    assert window.load_file(str(path))
+    window.change_settings({"isovalue": 0.7})
+    state = json.loads(json.dumps(context.save()))
+    window.close()
+    path.unlink()
+
+    molecule = context.current_molecule
+    context.project = str(tmp_path / "p.pmeprj")
+    _open_project(context, qapp, state)
+    assert "was not found" in context.messages[-1]
+    assert context.save() == state
+    context._current_molecule = Chem.MolFromSmiles("C")  # another document
+    assert context.save() == {}
+    context._current_molecule = molecule
+    for reset in context.resets:
+        reset()
+    assert context.save() == {}
+
+
+def test_copied_project_reads_the_file_beside_it(context, qapp, tmp_path):
+    for name in ("old", "new"):
+        (tmp_path / name).mkdir()
+        _copy(tmp_path / name / "w.wfn")
+    window = _opened(context, "h2o_631gd.wfn")
+    assert window.load_file(str(tmp_path / "old" / "w.wfn"))
+    state = json.loads(json.dumps(context.save()))
+    context.project = str(tmp_path / "new" / "p.pmeprj")
+    _open_project(context, qapp, state)
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.path == str(tmp_path / "new" / "w.wfn")
+    window.close()
+
+
+def test_project_options_do_not_become_the_defaults(context, qapp):
+    window = _opened(context, "h2o_631gd.wfn")
+    state = json.loads(json.dumps(context.save()))
+    state["options"].update(isovalue=0.6, surface_color="#ef4444", grid_spacing=0.45)
+    context.modified = 0
+    assert window.restore(state["wfn"], state["options"])
+    window.open_slice()
+    assert context.modified == 0  # opening a project changes nothing
+
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    window.opacity_spin.setValue(0.5)
+    saved = settings.load_settings()
+    assert saved["opacity"] == 0.5
+    for key in ("isovalue", "surface_color", "grid_spacing"):
+        assert saved[key] == settings.DEFAULTS[key]
+    window.close()
+
+
+def test_changed_options_and_slice_atoms_mark_the_project(context, qapp):
+    window = _opened(context, "cubane.wfn")
+    window.open_slice()
+    assert context.modified == 0
+    window.iso_spin.setValue(0.7)
+    assert context.modified == 1
+    window.change_settings({"isovalue": 0.7})
+    assert context.modified == 1
+    window._slice.atom_combos[1].setCurrentIndex(5)
+    assert context.modified == 2
+    window.close()
+
+
+def test_title_uses_a_font_that_has_the_signs(monkeypatch):
+    from types import SimpleNamespace
+
+    from elf_analyzer import slice_window
+
+    fonts = [SimpleNamespace(name="DejaVu Sans"), SimpleNamespace(name="Meiryo")]
+    monkeypatch.setattr(slice_window.fontManager, "ttflist", fonts)
+    assert slice_window.title_fonts("ELF (Å) — a.wfn") == ["sans-serif"]
+    assert slice_window.title_fonts("ELF — 水.wfn") == ["sans-serif", "Meiryo"]
+
+
+def test_file_name_with_dollar_signs_is_no_formula(context, qapp, tmp_path):
+    window = _opened(context, "h2o_631gd.wfn")
+    assert window.load_file(str(_copy(tmp_path / "a$b^$c.wfn")))
+    window.open_slice()
+    window._slice.canvas.draw()
+    assert "a$b^$c.wfn" in window._slice.figure.axes[0].get_title()
     window.close()
