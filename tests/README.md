@@ -90,7 +90,8 @@ The constant moves outer surfaces. Distance of the outermost ELF = 0.80 point:
 | Water, lone-pair side, from O | 1.93 bohr | 1.93 bohr |
 | Li₂, from the midpoint, perpendicular | none (ELF stays above 0.80) | 5.00 bohr (ρ = 8 × 10⁻⁴) |
 
-The window says when the box cuts such a surface; a larger margin then shows the rest. For water, the water
+The window says when the box cuts such a surface; a larger margin then shows the rest. At the default margin of
+4.5 bohr the ELF = 0.80 surfaces of benzene, cubane and triplet CH₂ are whole. For water, the water
 dimer, benzene, triplet CH₂, Li₂, NO₂⁻ and ferrocene, the only parts dropped because their density stays below
 10⁻⁴ a.u. were tail fragments of water (highest density 3 × 10⁻⁵) at the faces of the box, never a closed surface.
 For water at the default spacing of 0.20 bohr the vertices of the ELF = 0.80 surface lie within 0.005 bohr

@@ -169,6 +169,11 @@ def validate_wavefunction(wfn):
                     f"The orbitals hold {wfn.electrons:.2f} electrons, but the file"
                     f" states {stated:g}: occupied orbitals are missing."
                 )
+        if wfn.spins is not None and (wfn.occupations < 0).any():
+            raise WfnError(
+                "The file has slightly negative natural occupations, and its"
+                " alpha/beta spins are unresolved."
+            )
         raise WfnError(
             "Open-shell wavefunction has unresolved alpha/beta spins; "
             "use a .wfx file with spin types."
@@ -231,6 +236,7 @@ class ElfSlice:
     open_shell: bool = False
     valence_elf: bool = False  # ECP/EDF present: ELF excludes core electrons
     edf_core: bool = False  # EDF core density is included in rho
+    label: str = ""  # which plane this is, for title and CSV
     version: str = PLUGIN_VERSION
 
     @property
@@ -568,6 +574,20 @@ def coordinate_plane(coords, plane_name="XY", offset=0.0):
     )
 
 
+def plane_label(symbols, mode, atoms, offset):
+    """Name a plane: "plane C1-C3-C5, offset +0.50 bohr"."""
+    if mode == "atoms":
+        name = "plane " + "-".join(f"{symbols[k]}{k + 1}" for k in atoms)
+    else:
+        name = f"{mode} plane through the mean atom position"
+    return f"{name}, offset {offset:+.2f} bohr" if offset else f"{name}, no offset"
+
+
+def hides_outer_shells(grid, isovalue):
+    """Whether *grid* exceeds *isovalue* where isosurface_mesh() may leave parts out."""
+    return bool(((grid.elf > isovalue) & (grid.rho < SURFACE_RHO_CUTOFF)).any())
+
+
 def default_plane_atoms(coords, charges):
     """Pick three non-collinear atom indices (heavy atoms first), padded if < 3."""
     pts = np.asarray(coords, dtype=float)
@@ -617,6 +637,7 @@ def evaluate_plane(
     chosen_atoms=None,
     progress=None,
     cancelled=None,
+    label="",
 ):
     """Evaluate ELF on a 2D *plane* through *wfn*. Returns ElfSlice or None."""
     if has_unresolved_open_shell(wfn):
@@ -657,6 +678,7 @@ def evaluate_plane(
         open_shell=is_open_shell(wfn),
         valence_elf=has_ecp(wfn),
         edf_core=len(wfn.core_centers) > 0,
+        label=label,
     )
 
 
@@ -666,6 +688,8 @@ def slice_to_csv(elf_slice, source_name=""):
     out.write(f"# ELF Analyzer v{PLUGIN_VERSION}\n")
     if source_name:
         out.write(f"# Source: {os.path.basename(source_name)}\n")
+    if elf_slice.label:
+        out.write(f"# Plane: {elf_slice.label}\n")
     if elf_slice.valence_elf:
         if elf_slice.edf_core:
             out.write("# Valence ELF (EDF core excluded); rho includes the core.\n")

@@ -34,14 +34,14 @@ SLICE_COLORMAPS = {
 
 PLANE_MODES = {
     "atoms": "Through 3 Atoms",
-    "XY": "XY Plane",
-    "XZ": "XZ Plane",
-    "YZ": "YZ Plane",
+    "XY": "XY Plane (Center)",
+    "XZ": "XZ Plane (Center)",
+    "YZ": "YZ Plane (Center)",
 }
 
 DEFAULTS = {
     "grid_spacing": 0.20,
-    "grid_margin": 3.0,
+    "grid_margin": 4.5,
     "show_surface": True,
     "isovalue": 0.80,
     "surface_color": "#3b82f6",
@@ -59,6 +59,9 @@ DEFAULTS = {
 
 #: Stored in a project: everything that changes what is shown.
 PROJECT_KEYS = tuple(key for key in DEFAULTS if key != "slice_dpi")
+
+#: These belong to one molecule and are no default for the next.
+_NOT_SAVED = frozenset({"slice_offset"})
 
 _BOUNDS = {
     "grid_spacing": (0.05, 0.50),
@@ -113,6 +116,13 @@ def load_settings(path=None):
             return sanitize(json.load(handle))
     except (OSError, ValueError):
         return dict(DEFAULTS)
+
+
+def save_changes(patch, path=None):
+    """Store only *patch*: the rest may come from a project, not from the user."""
+    patch = {key: value for key, value in patch.items() if key not in _NOT_SAVED}
+    if patch:
+        save_settings({**load_settings(path), **patch}, path)
 
 
 def save_settings(values, path=None):

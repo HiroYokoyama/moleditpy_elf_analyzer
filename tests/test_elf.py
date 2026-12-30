@@ -978,3 +978,27 @@ def test_only_the_box_opens_an_isosurface():
     cut, whole = (elf.compute_grid(wfn, 0.5, margin) for margin in (3.0, 6.0))
     assert elf.isosurface_mesh(cut, 0.80).n_open_edges > 0
     assert elf.isosurface_mesh(whole, 0.80).n_open_edges == 0
+
+
+def test_default_box_holds_the_outer_ch_surfaces():
+    margin = settings.DEFAULTS["grid_margin"]
+    for name in ("benzene.wfn", "cubane.wfn", "ch2_triplet.wfn"):
+        grid = elf.compute_grid(load(name), spacing=0.4, margin=margin)
+        assert elf.isosurface_mesh(grid, 0.80).n_open_edges == 0, name
+
+
+def test_saved_margin_of_the_user_is_kept(tmp_path):
+    path = tmp_path / "settings.json"
+    settings.save_settings({"grid_margin": 3.0}, path)
+    settings.save_changes({"opacity": 0.5, "slice_offset": 1.0}, path)
+    saved = settings.load_settings(path)
+    assert saved["grid_margin"] == 3.0 and saved["opacity"] == 0.5
+    assert saved["slice_offset"] == 0.0
+
+
+def test_negative_occupations_are_named_as_the_reason():
+    wfn = _mp2()
+    wfn.spins = ["a", "b"] * (len(wfn.occupations) // 2)
+    with pytest.raises(WfnError, match="negative natural occupations") as error:
+        elf.validate_wavefunction(wfn)
+    assert "use a .wfx file" not in str(error.value)

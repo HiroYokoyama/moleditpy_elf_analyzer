@@ -26,22 +26,16 @@ from PySide6.QtWidgets import (
 )
 
 from . import elf, settings
-from .slice_window import SliceWindow
+from .slice_window import SliceWindow, with_ending
 from .wavefunction import BOHR_TO_ANGSTROM, WfnError, read_wfn
+from .workers import retire
 
 _LOG = logging.getLogger(__name__)
 _OVERLAY = "elf_surface"
 _SURFACE_KEYS = frozenset(
     {"show_surface", "isovalue", "surface_color", "opacity", "smooth"}
 )
-_HOST_MARKS = {
-    "selection_highlight",
-    "measurement_labels",
-    "move_group_highlight",
-    "move_selected_atoms_highlight",
-}
 _SAME_ATOM = 0.01  # Angstrom
-_DETACHED_WORKERS: set[QThread] = set()
 
 
 def file_digest(path):
@@ -140,17 +134,20 @@ def share_molecule(context, mol):
     context.current_molecule = mol
 
 
-def same_geometry(first, second):
-    """Whether two RDKit molecules have the same elements at the same positions."""
+def same_elements(first, second):
+    """Whether two RDKit molecules have the same elements in the same order."""
     if first is None or second is None:
         return False
-    if first.GetNumAtoms() != second.GetNumAtoms():
+    return [a.GetAtomicNum() for a in first.GetAtoms()] == [
+        a.GetAtomicNum() for a in second.GetAtoms()
+    ]
+
+
+def same_geometry(first, second):
+    """Whether two RDKit molecules have the same elements at the same positions."""
+    if not same_elements(first, second):
         return False
     if first.GetNumConformers() == 0 or second.GetNumConformers() == 0:
-        return False
-    if [a.GetAtomicNum() for a in first.GetAtoms()] != [
-        a.GetAtomicNum() for a in second.GetAtoms()
-    ]:
         return False
     c1 = np.array(first.GetConformer().GetPositions())
     c2 = np.array(second.GetConformer().GetPositions())
@@ -208,13 +205,17 @@ class ElfDialog(QDialog):
         self.path = ""
         self.grid = None
         self._molecule = None
-        self._molecule_actors = {}
-        self._tracked_host = False
+        self._actor = None  # the surface as drawn last
+        self._moved = False  # the atoms are not at the geometry of the file
+        self._host_file = None  # the current file of the host at the last look
+        self._other = None  # a wavefunction file the host opened after this one
+        self._cut = False  # the surface drawn last is cut by the box
         self._worker = None
         self._calc_id = 0
         self._slice = None
         self._slice_atoms = None  # A1-A3 of the project, until the slice is opened
         self._grid_status = ""
+        self._ready_status = ""
         self._digest = None  # of the file when it was read
         self._reread_note = ""
         self._electron_note = ""
@@ -347,11 +348,20 @@ class ElfDialog(QDialog):
     def change_settings(self, patch):
         old = self.settings
         self.settings = settings.sanitize({**self.settings, **patch})
-        settings.save_settings(self.settings)
+        changed = {k: v for k, v in self.settings.items() if v != old[k]}
+        if not changed:
+            return
+        settings.save_changes(changed)
+        self._mark_modified()
         if self.grid is not None and any(
             self.settings[k] != old[k] for k in _SURFACE_KEYS
         ):
             self.draw()
+
+    def _mark_modified(self):
+        """Tell the host that the project would now be saved differently."""
+        if self.wfn is not None and self.state_for_project():
+            self.context.mark_project_modified()
 
     def choose_file(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -414,6 +424,9 @@ class ElfDialog(QDialog):
         self._stop_worker()
         self.close_slice()
         self.clear_overlay()
+        if not reread or path != self.path:
+            self.settings = {**self.settings, "slice_offset": 0.0}
+        self._moved, self._other, self._host_file = False, None, None
         self.wfn = wfn
         self.path = path
         self.grid = None
@@ -454,11 +467,33 @@ class ElfDialog(QDialog):
         )
         self.file_label.setToolTip(path)
         self.show_molecule(expected)
-        self.status.setText(
+        if expected is None or reread:  # a project has its own history
+            self._start_history(new_document=expected is None)
+        self._grid_status = ""
+        self._ready_status = (
             "Press Calculate ELF Grid for 3D isosurfaces or open 2D Plane Slice."
             + status_note
         )
+        self.status.setText(self._ready_status)
         return True
+
+    def _start_history(self, new_document):
+        """Make the molecule the first undo state, so that Undo does not empty the host.
+
+        In a document that was there before, only if the user has no steps to undo.
+        """
+        host = self.context.get_main_window()
+        if host is None:
+            return
+        actions = host.edit_actions_manager
+        unsaved = False
+        if not new_document:
+            if len(actions.undo_stack) > 1 or actions.redo_stack:
+                return
+            unsaved = host.state_manager.has_unsaved_changes
+        actions.reset_history()
+        host.set_has_unsaved_changes(unsaved)
+        host.state_manager.update_window_title()
 
     def _file_changed(self):
         """Whether the file was rewritten since it was read."""
@@ -497,32 +532,9 @@ class ElfDialog(QDialog):
             share_molecule(self.context, shown)
         else:
             self.context.draw_molecule_3d(shown)
-        self.note_molecule_actors()
         self.timer.start()
         self.context.enter_3d_viewer_mode()
         self.context.reset_3d_camera()
-
-    def _host_actors(self):
-        plotter = self.context.plotter
-        if plotter is None:
-            return {}
-        return {
-            name: actor
-            for name, actor in plotter.actors.items()
-            if name != _OVERLAY and name not in _HOST_MARKS
-        }
-
-    def note_molecule_actors(self):
-        self._molecule_actors = dict(self._host_actors())
-        self._tracked_host = True
-
-    def host_has_redrawn(self):
-        if not self._tracked_host:
-            return False
-        now = self._host_actors()
-        return set(now) != set(self._molecule_actors) or any(
-            now[k] is not self._molecule_actors[k] for k in now
-        )
 
     def is_shown(self):
         current = self.context.current_molecule
@@ -536,7 +548,7 @@ class ElfDialog(QDialog):
         if self.wfn is None:
             self.timer.stop()
             return
-        if not self.is_shown():
+        if not same_elements(self._molecule, self.context.current_molecule):
             self._stop_worker()
             self.clear_overlay()
             self.close_slice()
@@ -546,30 +558,75 @@ class ElfDialog(QDialog):
             self._molecule = None
             self.file_label.setText("No file opened.")
             self.file_label.setToolTip("")
-            self._tracked_host = False
-            self._molecule_actors = {}
+            self._actor = None
             self.calc_button.setEnabled(False)
             self.slice_button.setEnabled(False)
             self.cube_button.setEnabled(False)
             self.timer.stop()
             self.status.setText("Another molecule is shown; ELF results cleared.")
             return
-        if self.host_has_redrawn():
-            self.note_molecule_actors()
-            if self.grid is not None:
+        moved = not self.is_shown()
+        other = self._other_wavefunction()
+        if (moved, other) != (self._moved, self._other):
+            self._moved, self._other = moved, other
+            self.draw()
+        elif self._actor is not None and self.context.plotter is not None:
+            # Only the own actor counts: other analyzers redraw theirs as well.
+            if self.context.plotter.actors.get(_OVERLAY) is not self._actor:
                 self.draw()
+
+    def _other_wavefunction(self):
+        """Another wavefunction file that the host has open by now, or None.
+
+        It stays the other one when the document is then saved as a project.
+        """
+        path = self.context.get_current_file()
+        if path == self._host_file:
+            return self._other
+        self._host_file = path
+        if (
+            not isinstance(path, str)
+            or os.path.splitext(path)[1].lower() not in (".wfn", ".wfx")
+            or not os.path.isfile(path)
+        ):
+            return self._other
+        same = os.path.normcase(os.path.abspath(path)) == os.path.normcase(
+            os.path.abspath(self.path)
+        )
+        return None if same else path
+
+    def _hidden_reason(self):
+        """Why the result does not belong to the molecule shown, or ""."""
+        name = os.path.basename(self.path)
+        if self._other:
+            other = os.path.basename(self._other)
+            return (
+                f"MoleditPy now shows {other}; this window still holds {name}, so its"
+                " surface is hidden. Choose ELF Analyzer in the menu to load"
+                f" {other}."
+            )
+        if self._moved:
+            return (
+                f"The atoms are not where {name} has them, so its ELF surface is"
+                " hidden. Undo brings it back."
+            )
+        return ""
 
     def start_calculation(self):
         if self.wfn is None or self._worker is not None:
+            return
+        if self._hidden_reason():
+            self.status.setText(self._hidden_reason())
             return
         spacing = self.spacing_spin.value()
         margin = self.margin_spin.value()
         if self._file_changed() and not self._read_again():
             return
+        old = self.settings
         self.settings = settings.sanitize(
             {**self.settings, "grid_spacing": spacing, "grid_margin": margin}
         )
-        settings.save_settings(self.settings)
+        settings.save_changes({k: v for k, v in self.settings.items() if v != old[k]})
 
         self.open_button.setEnabled(False)
         self.calc_button.setEnabled(False)
@@ -652,24 +709,8 @@ class ElfDialog(QDialog):
         self._calc_id += 1
         worker = self._worker
         if worker is not None:
-            for sig in (worker.progressed, worker.finished_grid, worker.failed):
-                try:
-                    sig.disconnect()
-                except RuntimeError:
-                    pass
-            worker.requestInterruption()
-            finished = worker.wait(5000)
             self._worker = None
-            if finished:
-                worker.deleteLater()
-            else:
-                worker.setParent(None)
-                _DETACHED_WORKERS.add(worker)
-                worker.finished.connect(lambda w=worker: _DETACHED_WORKERS.discard(w))
-                worker.finished.connect(worker.deleteLater)
-                if not worker.isRunning():
-                    _DETACHED_WORKERS.discard(worker)
-                    worker.deleteLater()
+            retire(worker, (worker.progressed, worker.finished_grid, worker.failed))
             self.progress.setVisible(False)
             self.open_button.setEnabled(True)
             self.calc_button.setEnabled(self.wfn is not None)
@@ -689,26 +730,39 @@ class ElfDialog(QDialog):
         if plotter is None:
             return
         plotter.remove_actor(_OVERLAY, render=False)
-        if self.grid is None or not self.settings["show_surface"]:
+        self._actor, self._cut = None, False
+        hidden = self._hidden_reason()
+        if hidden or self.grid is None or not self.settings["show_surface"]:
             plotter.render()
-            if self.grid is not None:
-                self.status.setText(self._grid_status)
+            self.status.setText(hidden or self._grid_status or self._ready_status)
             return
-        mesh = elf.isosurface_mesh(
-            self.grid,
-            isovalue=self.settings["isovalue"],
-            smooth=self.settings["smooth"],
-        )
-        if mesh is not None:
-            plotter.add_mesh(
-                mesh,
-                name=_OVERLAY,
-                color=self.settings["surface_color"],
-                opacity=self.settings["opacity"],
-                smooth_shading=True,
-                reset_camera=False,
-                render=False,
+        try:
+            mesh = elf.isosurface_mesh(
+                self.grid,
+                isovalue=self.settings["isovalue"],
+                smooth=self.settings["smooth"],
             )
+            if mesh is not None:
+                plotter.add_mesh(
+                    mesh,
+                    name=_OVERLAY,
+                    color=self.settings["surface_color"],
+                    opacity=self.settings["opacity"],
+                    smooth_shading=True,
+                    reset_camera=False,
+                    render=False,
+                )
+                self._actor = plotter.actors.get(_OVERLAY)
+                # An isosurface is closed unless the box ends it.
+                self._cut = bool(mesh.n_open_edges)
+        except (ValueError, RuntimeError, MemoryError, ArithmeticError) as exc:
+            _LOG.warning("ELF Analyzer: drawing the surface failed", exc_info=True)
+            plotter.render()
+            reason = str(exc) or type(exc).__name__
+            self.status.setText(
+                f"{self._grid_status} The surface could not be drawn: {reason}"
+            )
+            return
         plotter.render()
         text = self._grid_status
         if mesh is None:
@@ -716,7 +770,7 @@ class ElfDialog(QDialog):
                 f" No ELF = {self.settings['isovalue']:.2f} isosurface where the"
                 f" density reaches {elf.SURFACE_RHO_CUTOFF:g} a.u."
             )
-        elif mesh.n_open_edges:  # an isosurface is closed unless the box ends it
+        elif self._cut:
             text += " The surface is cut by the edge of the grid (see Margin)."
         self.status.setText(text)
 
@@ -726,6 +780,7 @@ class ElfDialog(QDialog):
         if self._slice is None:
             self._slice = SliceWindow(self.settings, self)
             self._slice.settings_changed.connect(self.change_settings)
+            self._slice.atoms_changed.connect(self._mark_modified)
             self._slice.refresh = self._refresh_slice
         self._slice.set_wavefunction(
             self.wfn, self.settings, self.path, atoms=self._chosen_atoms()
@@ -743,6 +798,7 @@ class ElfDialog(QDialog):
     def close_slice(self):
         if self._slice is not None:
             try:
+                self._slice.stop()
                 self._slice.close()
                 self._slice.wfn = None
                 self._slice.elf_slice = None
@@ -759,12 +815,14 @@ class ElfDialog(QDialog):
             if self.path
             else "elf.cube"
         )
-        path, _ = QFileDialog.getSaveFileName(
+        path, chosen = QFileDialog.getSaveFileName(
             self,
             "Export ELF 3D Cube File",
             default,
             "Gaussian Cube Files (*.cube *.cub);;All Files (*)",
         )
+        if path:
+            path = with_ending(self, path, chosen, ".cube")
         if not path or self.wfn is not wfn or self.grid is not grid:
             return
         try:
@@ -774,10 +832,27 @@ class ElfDialog(QDialog):
                 self, "ELF Analyzer", f"Could not export cube file:\n{exc}"
             )
             return
-        self.status.setText(f"Exported cube file: {os.path.basename(path)}")
+        text = f"Exported cube file: {os.path.basename(path)}."
+        if elf.hides_outer_shells(grid, self.settings["isovalue"]):
+            text += (
+                " It also holds high ELF at densities below"
+                f" {elf.SURFACE_RHO_CUTOFF:g} a.u., where the 3D view leaves out"
+                " separate shells."
+            )
+        if self._cut:
+            text += (
+                f" The ELF = {self.settings['isovalue']:.2f} surface is cut by the"
+                " edge of the grid."
+            )
+        self.status.setText(text)
 
     def state_for_project(self):
-        if not self.isVisible() or not self.path or not self.is_shown():
+        if (
+            not self.isVisible()
+            or not self.path
+            or self._other
+            or not self.is_shown()
+        ):
             return {}
         atoms = self._chosen_atoms()
         return {
@@ -842,8 +917,7 @@ class ElfDialog(QDialog):
         self.wfn = None
         self.path = ""
         self._molecule = None
-        self._molecule_actors = {}
-        self._tracked_host = False
+        self._actor = None
 
     def reject(self):
         self._cleanup_on_close()
