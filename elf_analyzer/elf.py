@@ -43,7 +43,8 @@ _CHUNK = 4096
 #: Points times primitives evaluated at once by one thread; bounds its memory.
 _CHUNK_VALUES = 1_000_000
 #: Relaxed post-HF densities have natural occupations slightly below zero.
-_LOWEST_OCCUPATION = -0.1
+#: Spin-contaminated UMP2 densities reach about -0.25; far below, the file is wrong.
+_LOWEST_OCCUPATION = -0.5
 #: Largest deviation of the number of electrons from a whole number.
 _WHOLE_ELECTRONS = 0.05
 _THREADS = min(4, max(1, os.cpu_count() or 1))

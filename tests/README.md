@@ -109,6 +109,7 @@ and HI differ from those of Multiwfn on the same grid by at most 2 × 10⁻⁶, 
 
 - ELF split by spin or by σ/π orbitals, ELF basins, and Tsirelson's approximate ELF; the plugin has none of them.
 - Open-shell natural orbitals of post-HF densities, which the plugin refuses because they do not give the spins.
+- Molecules of more than 26 atoms, and compounds of the f block.
 - Functions beyond g, periodic systems, and values against a third program.
 
 A `.wfn` file with doubly and singly occupied orbitals is read as high spin by both programs. An open-shell singlet
