@@ -217,6 +217,7 @@ class ElfDialog(QDialog):
         self._grid_status = ""
         self._digest = None  # of the file when it was read
         self._reread_note = ""
+        self._electron_note = ""
         self.opening = False
 
         self.timer = QTimer(self)
@@ -422,7 +423,11 @@ class ElfDialog(QDialog):
         self.calc_button.setEnabled(True)
         self.slice_button.setEnabled(True)
         self.cube_button.setEnabled(False)
-        shell_kind = "open-shell" if elf.is_open_shell(wfn) else "closed-shell"
+        if elf.is_open_shell(wfn):
+            alpha, beta = (float(occ.sum()) for occ in wfn.spin_occupations())
+            shell_kind = f"open-shell, {alpha:g} α + {beta:g} β"
+        else:
+            shell_kind = "closed-shell"
         has_edf = len(wfn.core_centers) > 0
         has_ecp = has_edf or bool(wfn.missing_cores())
         if has_edf:
@@ -440,6 +445,9 @@ class ElfDialog(QDialog):
         else:
             core_note = ""
             status_note = ""
+        missing = elf.missing_electrons_note(wfn)
+        self._electron_note = f" {missing}" if missing else ""
+        status_note += self._electron_note
         self.file_label.setText(
             f"{os.path.basename(path)} ({len(wfn.symbols)} atoms, "
             f"{wfn.all_electrons:g} e⁻, {shell_kind}{core_note})"
@@ -606,7 +614,8 @@ class ElfDialog(QDialog):
             core_note = ""
         self._grid_status = (
             f"Done ({mode}): {nx} × {ny} × {nz} grid ({grid.n_points:,} points, "
-            f"spacing {grid.spacing:.2f} bohr).{core_note}{self._reread_note}"
+            f"spacing {grid.spacing:.2f} bohr).{core_note}{self._electron_note}"
+            f"{self._reread_note}"
         )
         self.status.setText(self._grid_status)
         self.draw()
@@ -707,6 +716,8 @@ class ElfDialog(QDialog):
                 f" No ELF = {self.settings['isovalue']:.2f} isosurface where the"
                 f" density reaches {elf.SURFACE_RHO_CUTOFF:g} a.u."
             )
+        elif mesh.n_open_edges:  # an isosurface is closed unless the box ends it
+            text += " The surface is cut by the edge of the grid (see Margin)."
         self.status.setText(text)
 
     def open_slice(self):
