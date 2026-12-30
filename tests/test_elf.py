@@ -879,7 +879,7 @@ def test_relaxed_mp2_natural_orbitals_use_the_closed_shell_formula():
 
 def test_negative_occupations_do_not_hide_an_open_shell():
     wfn = _mp2()
-    wfn.occupations[-1] = -0.11
+    wfn.occupations[-1] = -0.51
     with pytest.raises(WfnError, match="negative orbital occupation"):
         elf.validate_wavefunction(wfn)
 
@@ -1002,3 +1002,11 @@ def test_negative_occupations_are_named_as_the_reason():
     with pytest.raises(WfnError, match="negative natural occupations") as error:
         elf.validate_wavefunction(wfn)
     assert "use a .wfx file" not in str(error.value)
+
+
+def test_a_spin_contaminated_density_is_refused_for_its_spins():
+    """UMP2 of the pyridine cation reaches -0.25; the file is right, but has no spins."""
+    wfn = _mp2()
+    wfn.occupations[[0, -1]] += (-0.75, -0.25)
+    with pytest.raises(WfnError, match="unresolved alpha/beta spins"):
+        elf.validate_wavefunction(wfn)
