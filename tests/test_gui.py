@@ -890,3 +890,40 @@ def test_restoring_a_project_keeps_its_molecule(context, qapp):
     assert window.restore(os.path.join(FOLDER, "h2o_631gd.wfn"), {})
     assert context.current_molecule is own
     window.close()
+
+
+def test_label_names_the_spin_occupation_that_is_used(context, qapp):
+    """A .wfn file does not say whether two single electrons are a triplet."""
+    window = _opened(context, "ch2_triplet.wfn")
+    assert "8 e⁻, open-shell, 5 α + 3 β" in window.file_label.text()
+    window.close()
+
+
+def test_status_says_when_electrons_are_missing(context, qapp, tmp_path):
+    with open(os.path.join(FOLDER, "h2o_631gd.wfn"), encoding="utf-8") as handle:
+        head, tail = handle.read().rsplit("2.00000000", 1)
+    path = tmp_path / "part.wfn"
+    path.write_text(head + "1.46997463" + tail, encoding="utf-8")
+    context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(str(path))
+    assert "9.47 electrons, not a whole number" in window.status.text()
+    window.spacing_spin.setValue(0.5)
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    assert "Done" in window.status.text()
+    assert "9.47 electrons, not a whole number" in window.status.text()
+    window.close()
+
+
+def test_status_says_when_the_box_cuts_the_surface(context, qapp):
+    window = _opened(context, "cubane.wfn")
+    window.spacing_spin.setValue(0.5)
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+    assert "cut by the edge of the grid" in window.status.text()
+    window.change_settings({"isovalue": 0.98})
+    assert "cut by the edge" not in window.status.text()
+    window.close()

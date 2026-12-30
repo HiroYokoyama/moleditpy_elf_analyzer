@@ -923,3 +923,58 @@ def test_csv_says_when_the_atoms_do_not_fix_the_plane():
         plane = elf.plane_through_atoms(wfn.coords, *atoms)
         text = elf.slice_to_csv(elf.evaluate_plane(wfn, plane, size=5))
         assert (f"# {elf.ARBITRARY_PLANE}\n" in text) is on_a_line
+
+
+def test_points_agree_with_multiwfn_without_its_constant():
+    """Values printed by Multiwfn 3.8(dev), 8 December 2024, with ELF_addminimal= 0."""
+    cases = {
+        "benzene.wfn": (
+            [[0, 0, 0], [0, 2.6, 0], [4.2, 0.7, 0.9]],
+            [0.01638345752, 0.9437084424, 0.8967144647],
+        ),
+        "cubane.wfn": (
+            [[1.4, 1.4, 0], [2.9, 2.5, 2.7], [0.3, -1.1, 2.2]],
+            [0.9408243041, 0.9998125684, 0.8090992091],
+        ),
+        "ch2_triplet.wfn": (
+            [[0, 0, 1.2], [1, 0.5, 0], [0.4, -1.9, -1.3]],
+            [0.7841262653, 0.7926252469, 0.9970175821],
+        ),
+        "gaussian_h2o_mp2.wfn": (
+            [[0, 0, 1.2], [0.9, 0.4, -0.6], [1.7, 1.1, 0.8]],
+            [0.8926084040, 0.7459622961, 0.6216268106],
+        ),
+        "gaussian_hi_lanl2dz.wfx": (
+            [[0, 0, 2], [1.5, 0, 0], [2, 1.5, 0]],
+            [0.2071505213, 0.8465285161, 0.1984556304],
+        ),
+        "gamess_bih3_sbkjc.wfn": (
+            [[1.2, 0.3, 0.5], [2, -1, 1.3], [0, 0, -2.4]],
+            [0.6666479549, 0.9068832111, 0.9759281794],
+        ),
+    }
+    for name, (points, expected) in cases.items():
+        value = elf.evaluate_points(load(name), points)[1]
+        assert np.allclose(value, expected, rtol=0, atol=1e-9), name
+
+
+def test_missing_orbitals_are_named_as_the_reason():
+    """orca_2aim leaves out the weakly occupied orbitals of a CASSCF singlet."""
+    wfn = load("h2o_631gd.wfn")
+    assert elf.missing_electrons_note(wfn) == ""
+    wfn.occupations[-1] = 1.46997
+    assert "9.47 electrons" in elf.missing_electrons_note(wfn)
+    assert elf.validate_wavefunction(wfn) is wfn
+    wfn.spins = ["ab"] * len(wfn.occupations)
+    wfn.alpha_electrons = wfn.beta_electrons = 5.0
+    wfn.multiplicity = 1
+    with pytest.raises(WfnError, match=r"9\.47 electrons, but the file states 10"):
+        elf.validate_wavefunction(wfn)
+
+
+def test_only_the_box_opens_an_isosurface():
+    """The outer C-H surfaces of cubane end 4.6 bohr from H, beyond the default margin."""
+    wfn = load("cubane.wfn")
+    cut, whole = (elf.compute_grid(wfn, 0.5, margin) for margin in (3.0, 6.0))
+    assert elf.isosurface_mesh(cut, 0.80).n_open_edges > 0
+    assert elf.isosurface_mesh(whole, 0.80).n_open_edges == 0

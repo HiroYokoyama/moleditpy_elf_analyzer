@@ -29,7 +29,7 @@ _ELEMENT_NUMBERS = {sym: idx for idx, sym in enumerate(_ELEMENTS) if idx > 0}
 C_F_CLOSED = 0.3 * (3.0 * np.pi**2) ** (2.0 / 3.0)
 #: Uniform electron gas kinetic energy prefactor (3/10) * (6*pi^2)^(2/3) (open-shell).
 C_F_OPEN = 0.3 * (6.0 * np.pi**2) ** (2.0 / 3.0)
-#: Density cutoff below which ELF is set to 0.0 (matching Multiwfn).
+#: Density cutoff below which ELF is set to 0.0.
 RHO_CUTOFF = 1e-10
 #: Minimum peak electron density required on a 3D isosurface component
 #: to keep it; lower-density disconnected shells are asymptotic vacuum tails.
@@ -44,6 +44,8 @@ _CHUNK = 4096
 _CHUNK_VALUES = 1_000_000
 #: Relaxed post-HF densities have natural occupations slightly below zero.
 _LOWEST_OCCUPATION = -0.1
+#: Largest deviation of the number of electrons from a whole number.
+_WHOLE_ELECTRONS = 0.05
 _THREADS = min(4, max(1, os.cpu_count() or 1))
 #: Upper bound on 3D grid points. The grid retains two float64 arrays
 #: (rho, elf) = 16 bytes/point, so 32M points retain ~512 MB; slab
@@ -105,6 +107,17 @@ def has_unresolved_open_shell(wfn):
     return bool(full.any() and (np.abs(occ[full] - 1.0) < 0.1).any())
 
 
+def missing_electrons_note(wfn):
+    """Say that the orbitals do not hold a whole number of electrons, or return ""."""
+    total = wfn.electrons
+    if abs(total - round(total)) <= _WHOLE_ELECTRONS:
+        return ""
+    return (
+        f"The orbitals hold {total:.2f} electrons, not a whole number: the file may"
+        " lack occupied orbitals, so density and ELF may be wrong."
+    )
+
+
 def validate_wavefunction(wfn):
     """Reject unphysical values in a loaded wavefunction.
 
@@ -145,6 +158,17 @@ def validate_wavefunction(wfn):
     if len(wfn.powers) and (wfn.powers < 0).any():
         raise WfnError("The file has functions beyond g, which are not supported.")
     if has_unresolved_open_shell(wfn):
+        if (
+            wfn.alpha_electrons is not None
+            and wfn.beta_electrons is not None
+            and "?" not in (wfn.spins or ["?"])
+        ):
+            stated = wfn.alpha_electrons + wfn.beta_electrons
+            if abs(stated - wfn.electrons) > _WHOLE_ELECTRONS:
+                raise WfnError(
+                    f"The orbitals hold {wfn.electrons:.2f} electrons, but the file"
+                    f" states {stated:g}: occupied orbitals are missing."
+                )
         raise WfnError(
             "Open-shell wavefunction has unresolved alpha/beta spins; "
             "use a .wfx file with spin types."
