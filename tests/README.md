@@ -48,6 +48,7 @@ largest |difference| from Multiwfn with its default constant, everywhere and whe
 | System | Wavefunction | Formula | Spacing (bohr) | Constant off | Default, all points | Default, ρ > 10⁻³ |
 |---|---|---|---|---|---|---|
 | Water | RHF/6-31G(d), ORCA | closed | 0.27 | 5.0 × 10⁻⁷ | 0.98 | 0.10 |
+| Water, functions up to g | RHF/cc-pVQZ, ORCA | closed | 0.27 | 5.0 × 10⁻⁷ | 0.15 | 0.11 |
 | Water dimer | B3LYP/6-311++G(d,p), Gaussian | closed | 0.34 | 5.0 × 10⁻⁷ | 0.25 | 0.15 |
 | Water dimer | RHF/6-311++G(d,p), ORCA | closed | 0.34 | 5.0 × 10⁻⁷ | 0.32 | 0.17 |
 | Benzene | RHF/6-31G(d), ORCA | closed | 0.38 | 5.0 × 10⁻⁷ | 0.87 | 0.22 |
@@ -57,21 +58,16 @@ largest |difference| from Multiwfn with its default constant, everywhere and whe
 | Water, relaxed density | MP2(Full)/6-311++G(d,p), Gaussian | closed | 0.27 | 5.0 × 10⁻⁷ | 0.25 | 0.16 |
 | O₃, relaxed density | MP2(Full)/6-311++G(d,p), Gaussian | closed | 0.28 | 5.0 × 10⁻⁷ | 0.23 | 0.10 |
 | NO₂⁻ | RB3LYP/aug-cc-pVDZ, ORCA | closed | 0.28 | 5.0 × 10⁻⁷ | 0.21 | 0.16 |
-| Water with a ghost water | RHF/def2-SVP, ORCA | closed | 0.32 | 5.0 × 10⁻⁷ | 0.91 | 0.21 |
 | CH₂, triplet | UHF/6-31G(d), ORCA | open | 0.27 | 5.0 × 10⁻⁷ | 0.84 | 0.22 |
 | CH₃ (`.wfn` and `.wfx`) | UB3LYP/6-31G(d), Gaussian | open | 0.29 | 5.0 × 10⁻⁷ | 0.90 | 0.22 |
-| O₂, broken-symmetry singlet | UB3LYP/def2-SVP, ORCA | open | 0.25 | 5.0 × 10⁻⁷ | 0.05 | 0.04 |
-| H₂CO⁺ | UB3LYP/6-31+G(d), PySCF | open | 0.30 | 5.0 × 10⁻⁷ | 0.70 | 0.21 |
-| H₂CO⁻ | UB3LYP/6-31+G(d), PySCF | open | 0.30 | 5.0 × 10⁻⁷ | 0.94 | 0.15 |
-| CH₃Br⁺ | UB3LYP/def2-SVP, PySCF | open | 0.34 | 5.0 × 10⁻⁷ | 0.62 | 0.21 |
-| CH₃Br⁻ | UB3LYP/def2-SVP, PySCF | open | 0.34 | 5.0 × 10⁻⁷ | 1.00 | 0.18 |
+| Pyrene cation | UHF/6-31G(d), ORCA | open | 0.50 | 5.0 × 10⁻⁷ | 0.79 | 0.22 |
 | HI, ECP, `.wfn` without EDF | B3LYP/LANL2DZ, Gaussian | closed | 0.26 | 5.0 × 10⁻⁷ | 0.83 | 0.22 |
 | HI, ECP, `.wfx` with EDF | B3LYP/LANL2DZ, Gaussian | closed | 0.26 | 5.0 × 10⁻⁷ | 0.83 | 0.22 |
 | HI, small-core ECP, `.wfx` with EDF | B3LYP/def2-SVP, Gaussian | closed | 0.26 | 5.0 × 10⁻⁷ | 0.70 | 0.22 |
 | BiH₃, ECP | RHF/SBKJC, GAMESS | closed | 0.34 | 5.0 × 10⁻⁷ | 0.97 | 0.22 |
 | Ferrocene | RPBE0/def2-SVP, ORCA | closed | 0.45 | 5.0 × 10⁻⁷ | 0.55 | 0.21 |
+| Ni(CO)₄ | RPBE0/def2-SVP, ORCA | closed | 0.42 | 5.0 × 10⁻⁷ | 0.03 | 0.03 |
 | [Mn(H₂O)₆]²⁺, sextet | UPBE0/def2-SVP, ORCA | open | 0.54 | 5.0 × 10⁻⁷ | 0.22 | 0.18 |
-| NpF₆, doublet, f functions | UPBE/DKH-def2-SVP, ORCA | open | 0.45 | 5.0 × 10⁻⁷ | 0.01 | 0.01 |
 
 - 5.0 × 10⁻⁷ is the rounding of the six digits in the cube files of Multiwfn. At the 18 points of the
   automated test, printed with ten digits, the difference is below 6 × 10⁻¹¹.
@@ -94,9 +90,9 @@ The constant moves outer surfaces. Distance of the outermost ELF = 0.80 point:
 | Water, lone-pair side, from O | 1.93 bohr | 1.93 bohr |
 | Li₂, from the midpoint, perpendicular | none (ELF stays above 0.80) | 5.00 bohr (ρ = 8 × 10⁻⁴) |
 
-The window says when the box cuts such a surface; a larger margin then shows the rest. For water,
-Li₂, Li⁻, Na₂, NO₂⁻, H₂CO⁻, CH₃Br⁻, benzene, ferrocene and four others, the parts dropped because the density
-stays below 10⁻⁴ a.u. were tail fragments (highest density 3 × 10⁻⁵) cut by the box, never a closed surface.
+The window says when the box cuts such a surface; a larger margin then shows the rest. For water, the water
+dimer, benzene, triplet CH₂, Li₂, NO₂⁻ and ferrocene, the only parts dropped because their density stays below
+10⁻⁴ a.u. were tail fragments of water (highest density 3 × 10⁻⁵) at the faces of the box, never a closed surface.
 For water at the default spacing of 0.20 bohr the vertices of the ELF = 0.80 surface lie within 0.005 bohr
 (median; 99th percentile 0.04) of the true surface, and 0.006 (0.04) after smoothing.
 
@@ -114,9 +110,8 @@ and HI differ from those of Multiwfn on the same grid by at most 2 × 10⁻⁶, 
 - Open-shell natural orbitals of post-HF densities, which the plugin refuses because they do not give the spins.
 - Functions beyond g, periodic systems, and values against a third program.
 
-A `.wfn` file with doubly and singly occupied orbitals is read as high spin by both programs. For an open-shell singlet
-written that way, ELF is then that of the triplet: for twisted ethylene, up to 0.20 (where ρ > 10⁻³) from the
-singlet formula. The window shows the α and β electrons it uses.
+A `.wfn` file with doubly and singly occupied orbitals is read as high spin by both programs. An open-shell singlet
+written that way therefore gets the ELF of the triplet. The window shows the α and β electrons it uses.
 
 Multiwfn asks to be cited wherever it is used:
 
