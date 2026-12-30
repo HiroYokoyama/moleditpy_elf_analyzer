@@ -49,4 +49,12 @@ LGPL-3.0-or-later. See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md).
 
 ## Verification
 
-See [tests/README.md](tests/README.md) for test data and independent numerical verification against Multiwfn.
+The ELF was compared point by point with Multiwfn 3.8(dev), update of 8 December 2024, on
+identical grids of about 45,000 points for 26 wavefunctions from ORCA, Gaussian, GAMESS and
+PySCF: closed and open shells, ions, MP2 natural orbitals, ECPs with and without EDF, and
+three metal compounds. With the constant that Multiwfn adds to D(r) switched off
+(`ELF_addminimal= 0`), the largest difference is 5 × 10⁻⁷, the rounding of its cube files,
+wherever ρ ≥ 10⁻¹⁰ a.u.; below that this plugin sets ELF to 0. With the default constant of
+Multiwfn, its values are lower in the outer region (by up to 0.22 where ρ > 10⁻³, more
+farther out), so outer isosurfaces are larger in this plugin. See
+[tests/README.md](tests/README.md) for the full table and what was not compared.
