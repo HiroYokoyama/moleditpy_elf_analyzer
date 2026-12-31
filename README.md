@@ -24,7 +24,7 @@ and is not a localization result for the core electrons.
 
 ## Screenshots
 
-| 3D ELF Isosurface (H₂O, ELF = 0.82) | 2D ELF Contour Map (Benzene molecular plane) |
+| 3D ELF Isosurface (Benzene, ELF = 0.80) | 2D ELF Contour Map (Benzene molecular plane) |
 | :---: | :---: |
 | ![3D ELF Isosurface](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_elf_analyzer/main/img/elf_3d.png) | ![2D ELF Contour Map](https://raw.githubusercontent.com/HiroYokoyama/moleditpy_elf_analyzer/main/img/elf_2d.png) |
 
