@@ -20,6 +20,7 @@ from itertools import combinations
 import numpy as np
 
 from . import PLUGIN_VERSION
+from .results import Results
 from .wavefunction import (
     _ELEMENTS,
     BOHR_TO_ANGSTROM,
@@ -191,8 +192,8 @@ class ElfGrid:
     """Electron density and ELF on a 3D Cartesian grid (atomic units)."""
 
     origin: np.ndarray  # bohr, shape (3,)
-    spacing: float  # bohr
-    rho: np.ndarray  # shape (nx, ny, nz)
+    spacing: float | np.ndarray  # bohr; an array if a cube file has three
+    rho: np.ndarray | None  # shape (nx, ny, nz); None if ELF is from a cube file
     elf: np.ndarray  # shape (nx, ny, nz)
     open_shell: bool = False
     valence_elf: bool = False  # EDF core present: ELF excludes the core
@@ -200,11 +201,11 @@ class ElfGrid:
 
     @property
     def shape(self):
-        return self.rho.shape
+        return self.elf.shape
 
     @property
     def n_points(self):
-        return int(self.rho.size)
+        return int(self.elf.size)
 
 
 @dataclass
@@ -451,11 +452,13 @@ def isosurface_mesh(grid, isovalue=0.80, smooth=True, rho_cutoff=SURFACE_RHO_CUT
         raise ValueError("ELF isovalue must be finite.")
     if not math.isfinite(rho_cutoff):
         raise ValueError("Density cutoff must be finite.")
+    if grid.rho is None:
+        rho_cutoff = 0.0
     import pyvista as pv
 
     vol = pv.ImageData(
         dimensions=grid.shape,
-        spacing=(grid.spacing * BOHR_TO_ANGSTROM,) * 3,
+        spacing=tuple(np.broadcast_to(grid.spacing, 3) * BOHR_TO_ANGSTROM),
         origin=tuple(grid.origin * BOHR_TO_ANGSTROM),
     )
     vol.point_data["elf"] = grid.elf.ravel(order="F")
@@ -582,6 +585,8 @@ def plane_label(symbols, mode, atoms, offset):
 
 def hides_outer_shells(grid, isovalue):
     """Whether *grid* exceeds *isovalue* where isosurface_mesh() may leave parts out."""
+    if grid.rho is None:
+        return False
     return bool(((grid.elf > isovalue) & (grid.rho < SURFACE_RHO_CUTOFF)).any())
 
 
@@ -656,9 +661,7 @@ def evaluate_plane(
             return None
         end = min(start + _CHUNK, n)
         try:
-            r_part, e_part = evaluate_points(
-                wfn, pts[start:end], _cancelled=cancelled
-            )
+            r_part, e_part = evaluate_points(wfn, pts[start:end], _cancelled=cancelled)
         except _Cancelled:
             return None
         rho[start:end] = r_part
@@ -730,7 +733,7 @@ def write_cube(path, wfn, grid):
     """Write *grid* ELF values and *wfn* geometry in standard Gaussian .cube format."""
     nx, ny, nz = grid.shape
     origin = np.asarray(grid.origin, dtype=float)
-    spacing = float(grid.spacing)
+    dx, dy, dz = (float(v) for v in np.broadcast_to(grid.spacing, 3))
     coords = np.asarray(wfn.coords, dtype=float)
     charges = np.asarray(wfn.charges, dtype=float)
     n_atoms = len(wfn.symbols)
@@ -758,15 +761,13 @@ def write_cube(path, wfn, grid):
         handle.write(
             f"{n_atoms:5d}{origin[0]:12.6f}{origin[1]:12.6f}{origin[2]:12.6f}\n"
         )
-        handle.write(f"{nx:5d}{spacing:12.6f}{0.0:12.6f}{0.0:12.6f}\n")
-        handle.write(f"{ny:5d}{0.0:12.6f}{spacing:12.6f}{0.0:12.6f}\n")
-        handle.write(f"{nz:5d}{0.0:12.6f}{0.0:12.6f}{spacing:12.6f}\n")
+        handle.write(f"{nx:5d}{dx:12.6f}{0.0:12.6f}{0.0:12.6f}\n")
+        handle.write(f"{ny:5d}{0.0:12.6f}{dy:12.6f}{0.0:12.6f}\n")
+        handle.write(f"{nz:5d}{0.0:12.6f}{0.0:12.6f}{dz:12.6f}\n")
         for sym, charge, (x, y, z) in zip(wfn.symbols, charges, coords):
             charge_val = float(charge)
             atomic_num = (
-                0
-                if charge_val <= 0.0
-                else _ELEMENT_NUMBERS.get(sym, round(charge_val))
+                0 if charge_val <= 0.0 else _ELEMENT_NUMBERS.get(sym, round(charge_val))
             )
             handle.write(
                 f"{atomic_num:5d}{charge_val:12.6f}{x:12.6f}{y:12.6f}{z:12.6f}\n"
@@ -780,3 +781,38 @@ def write_cube(path, wfn, grid):
                     + "\n"
                     for start in range(0, nz, 6)
                 )
+
+
+def to_results(wfn, grid, data):
+    """The Results that hold *grid* and what JSON knows of the window, *data*."""
+    data = {**data, "open_shell": grid.open_shell, "valence_elf": grid.valence_elf}
+    results = Results({"wfn": wfn}, data=data, version=grid.version)
+    results.set_box(grid.origin, grid.spacing)
+    results.arrays["elf"] = grid.elf
+    if grid.rho is not None:
+        results.arrays["rho"] = grid.rho
+    return results
+
+
+def from_results(results):
+    """The ElfGrid of a result file; WfnError if it is damaged."""
+    origin, spacing = results.box()
+    values = results.array("elf", None, None, None)
+    return ElfGrid(
+        origin,
+        spacing,
+        results.array("rho", *values.shape) if "rho" in results.arrays else None,
+        values,
+        results.data.get("open_shell") is True,
+        results.data.get("valence_elf") is True,
+        results.version,
+    )
+
+
+def cube_results(cube):
+    """Results from a cube file of ELF."""
+    if cube.values.min() < -1e-3 or cube.values.max() > 1.001:
+        raise WfnError("The cube file does not hold ELF, which is between 0 and 1.")
+    version = f"{PLUGIN_VERSION}, from a cube file"
+    grid = ElfGrid(cube.origin, cube.spacing, None, cube.values, version=version)
+    return to_results(cube.atoms, grid, {})
