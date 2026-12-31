@@ -25,12 +25,23 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from . import elf, settings
+from . import _same_file, elf, settings
+from .results import (
+    CUBE_NOTE,
+    has_orbitals,
+    is_result_file,
+    load_results,
+    read_cube,
+    save_results,
+    spacing_text,
+)
+from .results_button import ResultsButton
 from .slice_window import SliceWindow, with_ending
 from .wavefunction import BOHR_TO_ANGSTROM, WfnError, read_wfn
 from .workers import retire
 
 _LOG = logging.getLogger(__name__)
+_RESULTS = "ELF Analyzer"
 _OVERLAY = "elf_surface"
 _SURFACE_KEYS = frozenset(
     {"show_surface", "isovalue", "surface_color", "opacity", "smooth"}
@@ -216,6 +227,7 @@ class ElfDialog(QDialog):
         self._slice_atoms = None  # A1-A3 of the project, until the slice is opened
         self._grid_status = ""
         self._ready_status = ""
+        self.results_for = None  # the file that the host had open with these results
         self._digest = None  # of the file when it was read
         self._reread_note = ""
         self._electron_note = ""
@@ -338,6 +350,10 @@ class ElfDialog(QDialog):
         self.cube_button.setEnabled(False)
         self.cube_button.clicked.connect(self.export_cube)
         bottom.addWidget(self.cube_button)
+        self.results_button = ResultsButton(
+            self, "ELF Analyzer", "elf", self.load_file, self._say, ("ELF",)
+        )
+        bottom.addWidget(self.results_button)
         bottom.addStretch(1)
         layout.addLayout(bottom)
 
@@ -389,15 +405,51 @@ class ElfDialog(QDialog):
             self.opening = False
         return True
 
-    def load_file(self, path, expected=None, reread=False):
+    def _say(self, text):
+        self.status.setText(text)
+
+    def is_busy(self):
+        return self._worker is not None
+
+    def results_writer(self):
+        """A function that saves the present result to a path, or None."""
+        wfn, grid = self.wfn, self.grid
+        if wfn is None or grid is None:
+            return None
+        options = {key: self.settings[key] for key in settings.PROJECT_KEYS}
+        atoms = self._chosen_atoms()
+        if atoms:
+            options["slice_atoms"] = atoms
+        data = {"settings": options}
+
+        def write(path):
+            save_results(path, _RESULTS, elf.to_results(wfn, grid, data))
+            if self.wfn is wfn and _same_file(path, self.path):
+                self._digest = file_digest(path)
+
+        return write
+
+    def load_cubes(self, paths):
+        """Show the ELF of a cube file; WfnError if it holds something else."""
+        self.load_file(paths[0], saved=elf.cube_results(read_cube(paths[0])))
+
+    def load_file(self, path, expected=None, reread=False, saved=None):
         """Read *path* and show its molecule in a new document.
+
+        It is a wavefunction or a result file, unless *saved* has its content.
 
         The document stays if *expected*, its molecule, is given, or if *reread*
         and the file still holds the molecule that is shown.
         """
         digest = file_digest(path)
+        kind = "results" if is_result_file(path) else "wavefunction"
         try:
-            wfn = elf.validate_wavefunction(read_wfn(path))
+            if saved is None and is_result_file(path):
+                saved = load_results(path, _RESULTS)
+            wfn = read_wfn(path) if saved is None else saved.wfn
+            if saved is None or has_orbitals(wfn):
+                elf.validate_wavefunction(wfn)
+            grid = None if saved is None else elf.from_results(saved)
         except IndexError:
             QMessageBox.critical(
                 self,
@@ -406,11 +458,10 @@ class ElfDialog(QDialog):
                 "The file has functions beyond g, which are not supported.",
             )
             return False
-        except (OSError, WfnError) as exc:
-            QMessageBox.critical(
-                self, "ELF Analyzer", f"Could not read wavefunction:\n{exc}"
-            )
+        except (OSError, WfnError, MemoryError) as exc:
+            QMessageBox.critical(self, "ELF Analyzer", f"Could not read {kind}:\n{exc}")
             return False
+        reread = reread or grid is not None
         shown = self.context.current_molecule if reread else None
         if same_geometry(build_molecule(wfn), shown):
             expected = shown
@@ -433,16 +484,20 @@ class ElfDialog(QDialog):
         self._slice_atoms = None
         self._digest = digest
         self._reread_note = ""
-        self.calc_button.setEnabled(True)
-        self.slice_button.setEnabled(True)
+        self.results_for = None
+        orbitals = has_orbitals(wfn)
+        self.calc_button.setEnabled(orbitals)
+        self.slice_button.setEnabled(orbitals)
         self.cube_button.setEnabled(False)
-        if elf.is_open_shell(wfn):
+        if not orbitals:
+            shell_kind = "cube file"
+        elif elf.is_open_shell(wfn):
             alpha, beta = (float(occ.sum()) for occ in wfn.spin_occupations())
             shell_kind = f"open-shell, {alpha:g} α + {beta:g} β"
         else:
             shell_kind = "closed-shell"
         has_edf = len(wfn.core_centers) > 0
-        has_ecp = has_edf or bool(wfn.missing_cores())
+        has_ecp = has_edf or (orbitals and bool(wfn.missing_cores()))
         if has_edf:
             core_note = ", valence ELF (EDF core excluded)"
             status_note = (
@@ -463,7 +518,8 @@ class ElfDialog(QDialog):
         status_note += self._electron_note
         self.file_label.setText(
             f"{os.path.basename(path)} ({len(wfn.symbols)} atoms, "
-            f"{wfn.all_electrons:g} e⁻, {shell_kind}{core_note})"
+            + (f"{wfn.all_electrons:g} e⁻, " if orbitals else "")
+            + f"{shell_kind}{core_note})"
         )
         self.file_label.setToolTip(path)
         self.show_molecule(expected)
@@ -475,7 +531,20 @@ class ElfDialog(QDialog):
             + status_note
         )
         self.status.setText(self._ready_status)
+        if grid is not None:
+            self._show_saved(saved, grid)
         return True
+
+    def _show_saved(self, saved, grid):
+        """Show the *grid* of a result or cube file with the settings saved with it."""
+        self._take_options(saved.options())
+        # The host may still show the wavefunction file; the results belong to it.
+        self.results_for = self._host_file = self.context.get_current_file()
+        if has_orbitals(self.wfn):
+            self._take_grid(grid, f", calculated with v{saved.version}")
+        else:
+            self._electron_note = CUBE_NOTE
+            self._take_grid(grid)
 
     def _start_history(self, new_document):
         """Make the molecule the first undo state, so that Undo does not empty the host.
@@ -659,24 +728,29 @@ class ElfDialog(QDialog):
     def _on_finished(self, grid, calc_id=None):
         if calc_id is not None and calc_id != self._calc_id:
             return
+        self._take_grid(grid)
+        self.context.mark_project_modified()
+
+    def _take_grid(self, grid, tag=""):
         self.grid = grid
         self.cube_button.setEnabled(True)
         nx, ny, nz = grid.shape
         mode = "open-shell" if grid.open_shell else "closed-shell"
-        if self.wfn is not None and len(self.wfn.core_centers):
+        if not has_orbitals(self.wfn):
+            mode = "cube file"
+        if len(self.wfn.core_centers):
             core_note = " Valence ELF (EDF core excluded)."
         elif grid.valence_elf:
             core_note = " Valence ELF (ECP core absent)."
         else:
             core_note = ""
         self._grid_status = (
-            f"Done ({mode}): {nx} × {ny} × {nz} grid ({grid.n_points:,} points, "
-            f"spacing {grid.spacing:.2f} bohr).{core_note}{self._electron_note}"
+            f"Done ({mode}{tag}): {nx} × {ny} × {nz} grid ({grid.n_points:,} points, "
+            f"spacing {spacing_text(grid.spacing)} bohr).{core_note}{self._electron_note}"
             f"{self._reread_note}"
         )
         self.status.setText(self._grid_status)
         self.draw()
-        self.context.mark_project_modified()
 
     def _on_failed(self, message, calc_id=None):
         if calc_id is not None and calc_id != self._calc_id:
@@ -690,7 +764,7 @@ class ElfDialog(QDialog):
         self._worker = None
         self.progress.setVisible(False)
         self.open_button.setEnabled(True)
-        self.calc_button.setEnabled(self.wfn is not None)
+        self.calc_button.setEnabled(has_orbitals(self.wfn))
         self.cancel_button.setEnabled(False)
 
     def cancel_calculation(self):
@@ -701,7 +775,7 @@ class ElfDialog(QDialog):
         if self.grid is not None:
             text += (
                 " Still showing the previous grid"
-                f" (spacing {self.grid.spacing:.2f} bohr)."
+                f" (spacing {spacing_text(self.grid.spacing)} bohr)."
             )
         self.status.setText(text)
 
@@ -713,7 +787,7 @@ class ElfDialog(QDialog):
             retire(worker, (worker.progressed, worker.finished_grid, worker.failed))
             self.progress.setVisible(False)
             self.open_button.setEnabled(True)
-            self.calc_button.setEnabled(self.wfn is not None)
+            self.calc_button.setEnabled(has_orbitals(self.wfn))
             self.cancel_button.setEnabled(False)
 
     def clear_overlay(self):
@@ -834,9 +908,11 @@ class ElfDialog(QDialog):
             return
         text = f"Exported cube file: {os.path.basename(path)}."
         if elf.hides_outer_shells(grid, self.settings["isovalue"]):
+            where = f"at densities below {elf.SURFACE_RHO_CUTOFF:g} a.u."
+            if grid.rho is None:
+                where = "far from the atoms"
             text += (
-                " It also holds high ELF at densities below"
-                f" {elf.SURFACE_RHO_CUTOFF:g} a.u., where the 3D view leaves out"
+                f" It also holds high ELF {where}, where the 3D view leaves out"
                 " separate shells."
             )
         if self._cut:
@@ -847,12 +923,9 @@ class ElfDialog(QDialog):
         self.status.setText(text)
 
     def state_for_project(self):
-        if (
-            not self.isVisible()
-            or not self.path
-            or self._other
-            or not self.is_shown()
-        ):
+        if not self.isVisible() or not self.path or self._other or not self.is_shown():
+            return {}
+        if not has_orbitals(self.wfn):
             return {}
         atoms = self._chosen_atoms()
         return {
@@ -897,6 +970,14 @@ class ElfDialog(QDialog):
         if not self.load_file(path, expected=expected):
             return False
         if isinstance(options, dict):
+            self._take_options(options)
+            if self.grid is not None:
+                self.draw()
+        return True
+
+    def _take_options(self, options):
+        """Use the settings of a project or result file, but not as new defaults."""
+        if options:
             self.settings = settings.sanitize({**self.settings, **options})
             self._sync_controls_from_settings()
             atoms = options.get("slice_atoms")
@@ -906,7 +987,6 @@ class ElfDialog(QDialog):
                 and all(type(k) is int and 0 <= k < len(self.wfn.coords) for k in atoms)
             ):
                 self._slice_atoms = atoms
-        return True
 
     def _cleanup_on_close(self):
         self._stop_worker()

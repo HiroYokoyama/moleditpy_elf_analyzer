@@ -14,14 +14,20 @@ import csv
 import io
 import math
 import os
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import combinations
 
 import numpy as np
 
 from . import PLUGIN_VERSION
-from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM, WfnError
+from .results import Results
+from .wavefunction import (
+    _ELEMENTS,
+    BOHR_TO_ANGSTROM,
+    WfnError,
+    block_points,
+    evaluate_blocks,
+)
 
 _ELEMENT_NUMBERS = {sym: idx for idx, sym in enumerate(_ELEMENTS) if idx > 0}
 
@@ -47,7 +53,6 @@ _CHUNK_VALUES = 1_000_000
 _LOWEST_OCCUPATION = -0.5
 #: Largest deviation of the number of electrons from a whole number.
 _WHOLE_ELECTRONS = 0.05
-_THREADS = min(4, max(1, os.cpu_count() or 1))
 #: Upper bound on 3D grid points. The grid retains two float64 arrays
 #: (rho, elf) = 16 bytes/point, so 32M points retain ~512 MB; slab
 #: futures and isosurface/PyVista copies add roughly another
@@ -187,20 +192,26 @@ class ElfGrid:
     """Electron density and ELF on a 3D Cartesian grid (atomic units)."""
 
     origin: np.ndarray  # bohr, shape (3,)
-    spacing: float  # bohr
-    rho: np.ndarray  # shape (nx, ny, nz)
+    spacing: float | np.ndarray  # bohr; an array if a cube file has three
+    rho: np.ndarray | None  # shape (nx, ny, nz); None if ELF is from a cube file
     elf: np.ndarray  # shape (nx, ny, nz)
     open_shell: bool = False
     valence_elf: bool = False  # EDF core present: ELF excludes the core
     version: str = PLUGIN_VERSION
+    rho_guess: np.ndarray | None = None  # stands in for the missing rho of a cube
 
     @property
     def shape(self):
-        return self.rho.shape
+        return self.elf.shape
+
+    @property
+    def shell_rho(self):
+        """The density that tells which separate shells of a surface are left out."""
+        return self.rho_guess if self.rho is None else self.rho
 
     @property
     def n_points(self):
-        return int(self.rho.size)
+        return int(self.elf.size)
 
 
 @dataclass
@@ -264,7 +275,9 @@ def _channel_quantities(phi, first, occ):
     return rho, grad_sq, g_kin
 
 
-def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None, _cancelled=None):
+def evaluate_points(
+    wfn, points, chunk=_CHUNK, spin_polarized=None, _cancelled=None, _axes=None
+):
     """Return (rho, elf) at *points* (bohr, shape (N, 3)).
 
     Uses the spin-polarized Savin ELF when alpha/beta spin occupations are known
@@ -276,6 +289,8 @@ def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None, _cancelled=N
     rho but not in ELF: it has no orbitals, so its kinetic energy density is
     unknown, and mixing it into rho/grad rho alone would inflate ELF near
     the core. ELF is therefore the valence (orbital) ELF in that case.
+
+    Points that form a small grid are evaluated faster with its *_axes* (x, y, z).
     """
     if chunk <= 0:
         raise ValueError("Chunk size must be positive.")
@@ -297,6 +312,8 @@ def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None, _cancelled=N
     )
     has_core = len(wfn.core_centers) > 0
     chunk = min(chunk, max(1, _CHUNK_VALUES // max(1, len(wfn.exponents))))
+    if _axes is not None:
+        chunk = n
 
     rho_out = np.empty(n, dtype=float)
     elf_out = np.empty(n, dtype=float)
@@ -308,7 +325,10 @@ def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None, _cancelled=N
             wfn.before_chunk()
         end = min(start + chunk, n)
         part = pts[start:end]
-        phi, first, _ = wfn._fast_terms(part, False)
+        if _axes is None:
+            phi, first, _ = wfn._fast_terms(part, False)
+        else:
+            phi, *first = wfn.block_orbitals(*_axes, 1)
         core_rho = wfn._core(part)[0] if has_core else None
 
         elf = np.zeros(len(part), dtype=float)
@@ -387,49 +407,32 @@ def compute_grid(wfn, spacing=0.20, margin=3.0, progress=None, cancelled=None):
             f"Grid would hold {nx * ny * nz:,} points; increase the spacing "
             f"or reduce the margin (limit {MAX_GRID_POINTS:,})."
         )
-    yy, zz = np.meshgrid(ys, zs, indexing="ij")
-    yz = np.column_stack([yy.ravel(), zz.ravel()])
-    plane_n = len(yz)
     open_shell = is_open_shell(wfn)
     valence_elf = has_ecp(wfn)
+    shape = (nx, ny, nz)
+    rho_grid = np.empty(shape, dtype=float)
+    elf_grid = np.empty(shape, dtype=float)
 
-    def eval_slab(ix):
-        if cancelled is not None and cancelled():
-            return None
-        pts = np.empty((plane_n, 3), dtype=float)
-        pts[:, 0] = xs[ix]
-        pts[:, 1:] = yz
+    def eval_block(block):
+        axes = [axis[part] for axis, part in zip((xs, ys, zs), block)]
+        size = [len(axis) for axis in axes]
         try:
-            rho, elf_vals = evaluate_points(wfn, pts, _cancelled=cancelled)
+            rho, elf_vals = evaluate_points(
+                wfn, block_points(*axes), _cancelled=cancelled, _axes=axes
+            )
         except _Cancelled:
-            return None
-        return ix, rho.reshape(ny, nz), elf_vals.reshape(ny, nz)
+            return False
+        rho_grid[block] = rho.reshape(size)
+        elf_grid[block] = elf_vals.reshape(size)
+        return True
 
-    rho_grid = np.empty((nx, ny, nz), dtype=float)
-    elf_grid = np.empty((nx, ny, nz), dtype=float)
-    if progress is not None:
-        progress("Evaluating ELF grid...", 0.0)
+    def report(fraction):
+        if progress is not None:
+            progress("Evaluating ELF grid...", fraction)
 
-    done = 0
-    pool = ThreadPoolExecutor(max_workers=_THREADS)
-    completed = False
-    try:
-        futures = [pool.submit(eval_slab, ix) for ix in range(nx)]
-        for fut in futures:
-            if cancelled is not None and cancelled():
-                return None
-            res = fut.result()
-            if res is None:
-                return None
-            ix, r_s, e_s = res
-            rho_grid[ix] = r_s
-            elf_grid[ix] = e_s
-            done += 1
-            if progress is not None:
-                progress("Evaluating ELF grid...", done / nx)
-        completed = True
-    finally:
-        pool.shutdown(wait=completed, cancel_futures=not completed)
+    report(0.0)
+    if not evaluate_blocks(shape, eval_block, report, cancelled):
+        return None
 
     origin = np.array([xs[0], ys[0], zs[0]], dtype=float)
     return ElfGrid(
@@ -455,16 +458,19 @@ def isosurface_mesh(grid, isovalue=0.80, smooth=True, rho_cutoff=SURFACE_RHO_CUT
         raise ValueError("ELF isovalue must be finite.")
     if not math.isfinite(rho_cutoff):
         raise ValueError("Density cutoff must be finite.")
+    rho = grid.shell_rho
+    if rho is None:
+        rho_cutoff = 0.0
     import pyvista as pv
 
     vol = pv.ImageData(
         dimensions=grid.shape,
-        spacing=(grid.spacing * BOHR_TO_ANGSTROM,) * 3,
+        spacing=tuple(np.broadcast_to(grid.spacing, 3) * BOHR_TO_ANGSTROM),
         origin=tuple(grid.origin * BOHR_TO_ANGSTROM),
     )
     vol.point_data["elf"] = grid.elf.ravel(order="F")
     if rho_cutoff > 0.0:
-        vol.point_data["rho"] = grid.rho.ravel(order="F")
+        vol.point_data["rho"] = rho.ravel(order="F")
     surf = vol.contour([float(isovalue)], scalars="elf")
     if surf.n_points == 0:
         return None
@@ -586,7 +592,10 @@ def plane_label(symbols, mode, atoms, offset):
 
 def hides_outer_shells(grid, isovalue):
     """Whether *grid* exceeds *isovalue* where isosurface_mesh() may leave parts out."""
-    return bool(((grid.elf > isovalue) & (grid.rho < SURFACE_RHO_CUTOFF)).any())
+    rho = grid.shell_rho
+    if rho is None:
+        return False
+    return bool(((grid.elf > isovalue) & (rho < SURFACE_RHO_CUTOFF)).any())
 
 
 def default_plane_atoms(coords, charges):
@@ -660,9 +669,7 @@ def evaluate_plane(
             return None
         end = min(start + _CHUNK, n)
         try:
-            r_part, e_part = evaluate_points(
-                wfn, pts[start:end], _cancelled=cancelled
-            )
+            r_part, e_part = evaluate_points(wfn, pts[start:end], _cancelled=cancelled)
         except _Cancelled:
             return None
         rho[start:end] = r_part
@@ -734,7 +741,7 @@ def write_cube(path, wfn, grid):
     """Write *grid* ELF values and *wfn* geometry in standard Gaussian .cube format."""
     nx, ny, nz = grid.shape
     origin = np.asarray(grid.origin, dtype=float)
-    spacing = float(grid.spacing)
+    dx, dy, dz = (float(v) for v in np.broadcast_to(grid.spacing, 3))
     coords = np.asarray(wfn.coords, dtype=float)
     charges = np.asarray(wfn.charges, dtype=float)
     n_atoms = len(wfn.symbols)
@@ -762,15 +769,13 @@ def write_cube(path, wfn, grid):
         handle.write(
             f"{n_atoms:5d}{origin[0]:12.6f}{origin[1]:12.6f}{origin[2]:12.6f}\n"
         )
-        handle.write(f"{nx:5d}{spacing:12.6f}{0.0:12.6f}{0.0:12.6f}\n")
-        handle.write(f"{ny:5d}{0.0:12.6f}{spacing:12.6f}{0.0:12.6f}\n")
-        handle.write(f"{nz:5d}{0.0:12.6f}{0.0:12.6f}{spacing:12.6f}\n")
+        handle.write(f"{nx:5d}{dx:12.6f}{0.0:12.6f}{0.0:12.6f}\n")
+        handle.write(f"{ny:5d}{0.0:12.6f}{dy:12.6f}{0.0:12.6f}\n")
+        handle.write(f"{nz:5d}{0.0:12.6f}{0.0:12.6f}{dz:12.6f}\n")
         for sym, charge, (x, y, z) in zip(wfn.symbols, charges, coords):
             charge_val = float(charge)
             atomic_num = (
-                0
-                if charge_val <= 0.0
-                else _ELEMENT_NUMBERS.get(sym, round(charge_val))
+                0 if charge_val <= 0.0 else _ELEMENT_NUMBERS.get(sym, round(charge_val))
             )
             handle.write(
                 f"{atomic_num:5d}{charge_val:12.6f}{x:12.6f}{y:12.6f}{z:12.6f}\n"
@@ -784,3 +789,68 @@ def write_cube(path, wfn, grid):
                     + "\n"
                     for start in range(0, nz, 6)
                 )
+
+
+def to_results(wfn, grid, data):
+    """The Results that hold *grid* and what JSON knows of the window, *data*."""
+    data = {**data, "open_shell": grid.open_shell, "valence_elf": grid.valence_elf}
+    results = Results({"wfn": wfn}, data=data, version=grid.version)
+    results.set_box(grid.origin, grid.spacing)
+    results.arrays["elf"] = grid.elf
+    if grid.rho is not None:
+        results.arrays["rho"] = grid.rho
+    return results
+
+
+def guess_density(wfn, origin, spacing, shape):
+    """A rough density on a grid that depends only on the distances from the atoms.
+
+    A cube file of ELF has no density. This one falls below SURFACE_RHO_CUTOFF
+    0.3 angstrom outside the van der Waals radii: surfaces of shells, bonds and lone
+    pairs start well inside, and the separate shells of a density tail well outside.
+    """
+    from rdkit import Chem
+
+    table = Chem.GetPeriodicTable()
+    step = np.broadcast_to(spacing, 3)
+    outside = np.full(shape, np.inf)
+    for symbol, center in zip(wfn.symbols, wfn.coords):
+        x, y, z = (
+            (origin[i] + step[i] * np.arange(shape[i]) - center[i]) ** 2
+            for i in range(3)
+        )
+        distance = np.sqrt(x[:, None, None] + y[:, None] + z)
+        known = symbol in _ELEMENT_NUMBERS
+        radius = table.GetRvdw(symbol) if known else 1.5
+        np.minimum(outside, distance - (radius + 0.3) / BOHR_TO_ANGSTROM, out=outside)
+    return SURFACE_RHO_CUTOFF * np.exp(-2.0 * outside)
+
+
+def from_results(results):
+    """The ElfGrid of a result file; WfnError if it is damaged."""
+    origin, spacing = results.box()
+    values = results.array("elf", None, None, None)
+    rho = guess = None
+    if "rho" in results.arrays:
+        rho = results.array("rho", *values.shape)
+    else:
+        guess = guess_density(results.wfn, origin, spacing, values.shape)
+    return ElfGrid(
+        origin,
+        spacing,
+        rho,
+        values,
+        results.data.get("open_shell") is True,
+        results.data.get("valence_elf") is True,
+        results.version,
+        guess,
+    )
+
+
+def cube_results(cube):
+    """Results from a cube file of ELF."""
+    if cube.values.min() < -1e-3 or cube.values.max() > 1.001:
+        raise WfnError("The cube file does not hold ELF, which is between 0 and 1.")
+    version = f"{PLUGIN_VERSION}, from a cube file"
+    grid = ElfGrid(cube.origin, cube.spacing, None, cube.values, version=version)
+    return to_results(cube.atoms, grid, {})
