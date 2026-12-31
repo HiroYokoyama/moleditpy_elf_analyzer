@@ -908,9 +908,11 @@ class ElfDialog(QDialog):
             return
         text = f"Exported cube file: {os.path.basename(path)}."
         if elf.hides_outer_shells(grid, self.settings["isovalue"]):
+            where = f"at densities below {elf.SURFACE_RHO_CUTOFF:g} a.u."
+            if grid.rho is None:
+                where = "far from the atoms"
             text += (
-                " It also holds high ELF at densities below"
-                f" {elf.SURFACE_RHO_CUTOFF:g} a.u., where the 3D view leaves out"
+                f" It also holds high ELF {where}, where the 3D view leaves out"
                 " separate shells."
             )
         if self._cut:

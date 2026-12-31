@@ -198,10 +198,16 @@ class ElfGrid:
     open_shell: bool = False
     valence_elf: bool = False  # EDF core present: ELF excludes the core
     version: str = PLUGIN_VERSION
+    rho_guess: np.ndarray | None = None  # stands in for the missing rho of a cube
 
     @property
     def shape(self):
         return self.elf.shape
+
+    @property
+    def shell_rho(self):
+        """The density that tells which separate shells of a surface are left out."""
+        return self.rho_guess if self.rho is None else self.rho
 
     @property
     def n_points(self):
@@ -452,7 +458,8 @@ def isosurface_mesh(grid, isovalue=0.80, smooth=True, rho_cutoff=SURFACE_RHO_CUT
         raise ValueError("ELF isovalue must be finite.")
     if not math.isfinite(rho_cutoff):
         raise ValueError("Density cutoff must be finite.")
-    if grid.rho is None:
+    rho = grid.shell_rho
+    if rho is None:
         rho_cutoff = 0.0
     import pyvista as pv
 
@@ -463,7 +470,7 @@ def isosurface_mesh(grid, isovalue=0.80, smooth=True, rho_cutoff=SURFACE_RHO_CUT
     )
     vol.point_data["elf"] = grid.elf.ravel(order="F")
     if rho_cutoff > 0.0:
-        vol.point_data["rho"] = grid.rho.ravel(order="F")
+        vol.point_data["rho"] = rho.ravel(order="F")
     surf = vol.contour([float(isovalue)], scalars="elf")
     if surf.n_points == 0:
         return None
@@ -585,9 +592,10 @@ def plane_label(symbols, mode, atoms, offset):
 
 def hides_outer_shells(grid, isovalue):
     """Whether *grid* exceeds *isovalue* where isosurface_mesh() may leave parts out."""
-    if grid.rho is None:
+    rho = grid.shell_rho
+    if rho is None:
         return False
-    return bool(((grid.elf > isovalue) & (grid.rho < SURFACE_RHO_CUTOFF)).any())
+    return bool(((grid.elf > isovalue) & (rho < SURFACE_RHO_CUTOFF)).any())
 
 
 def default_plane_atoms(coords, charges):
@@ -794,18 +802,48 @@ def to_results(wfn, grid, data):
     return results
 
 
+def guess_density(wfn, origin, spacing, shape):
+    """A rough density on a grid that depends only on the distances from the atoms.
+
+    A cube file of ELF has no density. This one falls below SURFACE_RHO_CUTOFF
+    0.3 angstrom outside the van der Waals radii: surfaces of shells, bonds and lone
+    pairs start well inside, and the separate shells of a density tail well outside.
+    """
+    from rdkit import Chem
+
+    table = Chem.GetPeriodicTable()
+    step = np.broadcast_to(spacing, 3)
+    outside = np.full(shape, np.inf)
+    for symbol, center in zip(wfn.symbols, wfn.coords):
+        x, y, z = (
+            (origin[i] + step[i] * np.arange(shape[i]) - center[i]) ** 2
+            for i in range(3)
+        )
+        distance = np.sqrt(x[:, None, None] + y[:, None] + z)
+        known = symbol in _ELEMENT_NUMBERS
+        radius = table.GetRvdw(symbol) if known else 1.5
+        np.minimum(outside, distance - (radius + 0.3) / BOHR_TO_ANGSTROM, out=outside)
+    return SURFACE_RHO_CUTOFF * np.exp(-2.0 * outside)
+
+
 def from_results(results):
     """The ElfGrid of a result file; WfnError if it is damaged."""
     origin, spacing = results.box()
     values = results.array("elf", None, None, None)
+    rho = guess = None
+    if "rho" in results.arrays:
+        rho = results.array("rho", *values.shape)
+    else:
+        guess = guess_density(results.wfn, origin, spacing, values.shape)
     return ElfGrid(
         origin,
         spacing,
-        results.array("rho", *values.shape) if "rho" in results.arrays else None,
+        rho,
         values,
         results.data.get("open_shell") is True,
         results.data.get("valence_elf") is True,
         results.version,
+        guess,
     )
 
 

@@ -4,6 +4,7 @@ import json
 import os
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -106,9 +107,7 @@ class FakeContext:
 
 @pytest.fixture
 def context(qapp, tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        settings, "SETTINGS_FILE", str(tmp_path / "settings.json")
-    )
+    monkeypatch.setattr(settings, "SETTINGS_FILE", str(tmp_path / "settings.json"))
     ctx = FakeContext()
     plugin.initialize(ctx)
     yield ctx
@@ -394,9 +393,7 @@ def test_restore_skips_when_workspace_is_empty(context, qapp):
     context.menus["Analysis/Wavefunction/ELF Analyzer..."]()
     window = context.windows[plugin.WINDOW_ID]
     assert context.current_molecule is None
-    assert not window.restore(
-        os.path.join(FOLDER, "h2o_631gd.wfn"), {"isovalue": 0.65}
-    )
+    assert not window.restore(os.path.join(FOLDER, "h2o_631gd.wfn"), {"isovalue": 0.65})
     assert context.current_molecule is None
     assert window.wfn is None
     window.close()
@@ -643,9 +640,7 @@ def test_restore_validates_before_stopping_worker_or_mutating(
 
     # Empty workspace also does not stop an active worker
     context._current_molecule = None
-    assert not window.restore(
-        os.path.join(FOLDER, "h2o_631gd.wfn"), {"isovalue": 0.65}
-    )
+    assert not window.restore(os.path.join(FOLDER, "h2o_631gd.wfn"), {"isovalue": 0.65})
     assert stopped == []
     window.close()
 
@@ -1331,4 +1326,187 @@ def test_file_name_with_dollar_signs_is_no_formula(context, qapp, tmp_path):
     window.open_slice()
     window._slice.canvas.draw()
     assert "a$b^$c.wfn" in window._slice.figure.axes[0].get_title()
+    window.close()
+
+
+# -- result files and cube files ---------------------------------------------
+
+
+def _through_dialogs(monkeypatch, save=None, load=None):
+    """Answer the file dialogs of the Results button."""
+    from elf_analyzer import results_button
+
+    dialog = results_button.QFileDialog
+    several = isinstance(load, list)
+    monkeypatch.setattr(dialog, "getSaveFileName", lambda *_a: (save or "", ""))
+    monkeypatch.setattr(
+        dialog, "getOpenFileName", lambda *_a: ("" if several else load, "")
+    )
+    monkeypatch.setattr(dialog, "getOpenFileNames", lambda *_a: (load, ""))
+
+
+def _saved(window, monkeypatch, path):
+    """Save the results of *window* with its button."""
+    button = window.results_button
+    button.update_actions()
+    assert button.save_action.isEnabled() and button.load_action.isEnabled()
+    # The ending is added; the system has asked before a name that exists comes back.
+    name = str(path) if path.exists() else str(path)[: -len(".npz")]
+    _through_dialogs(monkeypatch, save=name)
+    button.save_action.trigger()
+    assert path.is_file()
+    return str(path)
+
+
+def _finish(window, qapp):
+    window.start_calculation()
+    assert window._worker.wait(30000)
+    qapp.processEvents()
+
+
+def _finish_or_reuse(window, qapp):
+    """Calculate; an unchanged grid in memory needs no worker."""
+    window.start_calculation()
+    if window._worker is not None:
+        assert window._worker.wait(30000)
+        qapp.processEvents()
+
+
+def test_results_come_back_without_the_wavefunction_file(
+    context, qapp, tmp_path, monkeypatch
+):
+    context.menus[MENU]()
+    window = context.windows[plugin.WINDOW_ID]
+    window.results_button.update_actions()
+    assert not window.results_button.save_action.isEnabled()
+    copied = _copy(tmp_path / "copy.wfn")
+    assert window.load_file(str(copied))
+    window.spacing_spin.setValue(0.5)
+    window.margin_spin.setValue(2.0)
+    window.iso_spin.setValue(0.75)
+    _finish(window, qapp)
+    grid, options = window.grid, context.save()["options"]
+    path = _saved(window, monkeypatch, tmp_path / "saved.npz")
+    window.close()
+    copied.unlink()
+
+    context._current_molecule = None
+    context.menus[MENU]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.grid is None
+    modified = context.modified
+    _through_dialogs(monkeypatch, load=path)
+    window.results_button.load_action.trigger()
+    for name in ("rho", "elf"):
+        assert np.allclose(getattr(window.grid, name), getattr(grid, name), rtol=1e-6)
+    assert window.grid.spacing == grid.spacing and window.grid.version == grid.version
+    assert "elf_surface" in context.plotter.actors
+    assert window._worker is None and context.modified == modified
+    assert "calculated with v" in window.status.text()
+    assert window.iso_spin.value() == 0.75
+    state = json.loads(json.dumps(context.save()))
+    assert state["options"] == options and state["wfn"] == path
+
+    # The wavefunction is in the file as well.
+    window.spacing_spin.setValue(0.48)
+    _finish(window, qapp)
+    assert window.grid.spacing == 0.48
+    window.close()
+
+    # A project that names the result file shows the results at once.
+    context.plotter.actors.clear()
+    context.load(state)
+    for _ in range(3):
+        qapp.processEvents()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.grid.spacing == 0.5
+    assert "elf_surface" in context.plotter.actors
+    window.close()
+
+
+def test_results_beside_the_open_wavefunction_file(
+    context, qapp, tmp_path, monkeypatch
+):
+    context.menus[MENU]()
+    window = context.windows[plugin.WINDOW_ID]
+    source = str(_copy(tmp_path / "copy.wfn"))
+    assert window.load_file(source)
+    window.spacing_spin.setValue(0.5)
+    _finish(window, qapp)
+    context.project = source  # as opened by the host
+    path = _saved(window, monkeypatch, tmp_path / "saved.npz")
+    molecule = context.current_molecule
+    assert window.load_file(path)
+    assert context.current_molecule is molecule  # the document stays
+    window.follow_host()
+    assert "elf_surface" in context.plotter.actors
+    context.menus[MENU]()  # only raises the window
+    assert window.path == path and window.grid is not None
+
+    # Saving over the open file is no change by somebody else.
+    _saved(window, monkeypatch, tmp_path / "saved.npz")
+    _finish_or_reuse(window, qapp)
+    assert window.path == path and "changed" not in window.status.text()
+
+    context.project = str(_copy(tmp_path / "another.wfn"))
+    window.follow_host()
+    assert "elf_surface" not in context.plotter.actors
+    window.close()
+
+
+def test_foreign_result_files_are_refused(context, tmp_path, monkeypatch):
+    from elf_analyzer.results import Results, save_results
+
+    context.menus[MENU]()
+    window = context.windows[plugin.WINDOW_ID]
+    assert window.load_file(os.path.join(FOLDER, "h2o_631gd.wfn"))
+    wfn, shown = window.wfn, []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox, "critical", lambda *a: shown.append(a[2])
+    )
+    foreign, damaged = str(tmp_path / "a.npz"), str(tmp_path / "b.npz")
+    save_results(foreign, "Another Analyzer", Results({"wfn": wfn}))
+    save_results(damaged, gui_module()._RESULTS, Results({"wfn": wfn}))
+    assert not window.load_file(foreign) and "Another Analyzer" in shown[0]
+    assert not window.load_file(damaged) and "results" in shown[1]
+    assert window.wfn is wfn
+    window.close()
+
+
+def gui_module():
+    from elf_analyzer import gui
+
+    return gui
+
+
+def test_a_cube_file_gives_the_same_surface(context, qapp, tmp_path, monkeypatch):
+    from elf_analyzer import elf
+
+    window = _calculated(context, qapp)
+    before = context.plotter.actors["elf_surface"]
+    path = str(tmp_path / "elf.cube")
+    elf.write_cube(path, window.wfn, window.grid)
+    _through_dialogs(monkeypatch, load=path)
+    window.results_button.cube_action.trigger()
+    after = context.plotter.actors["elf_surface"]
+    assert after.n_points == pytest.approx(before.n_points, rel=0.01)
+    assert np.allclose(after.bounds, before.bounds, atol=0.01)
+    assert "cube file" in window.file_label.text()
+    assert "does not store cube files" in window.status.text()
+    assert not window.calc_button.isEnabled() and not window.slice_button.isEnabled()
+    assert context.save() == {}
+
+    saved = _saved(window, monkeypatch, tmp_path / "saved.npz")
+    assert window.load_file(saved) and window.grid.rho is None
+    assert "elf_surface" in context.plotter.actors
+
+    text = (tmp_path / "elf.cube").read_text("utf-8").replace("E-01", "E+01")
+    (tmp_path / "rho.cube").write_text(text, "utf-8")
+    shown = []
+    monkeypatch.setattr(
+        QtWidgets.QMessageBox, "critical", lambda *a: shown.append(a[2])
+    )
+    _through_dialogs(monkeypatch, load=str(tmp_path / "rho.cube"))
+    window.results_button.cube_action.trigger()
+    assert "does not hold ELF" in shown[0] and window.path == saved
     window.close()
