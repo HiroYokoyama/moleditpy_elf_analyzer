@@ -14,14 +14,19 @@ import csv
 import io
 import math
 import os
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import combinations
 
 import numpy as np
 
 from . import PLUGIN_VERSION
-from .wavefunction import _ELEMENTS, BOHR_TO_ANGSTROM, WfnError
+from .wavefunction import (
+    _ELEMENTS,
+    BOHR_TO_ANGSTROM,
+    WfnError,
+    block_points,
+    evaluate_blocks,
+)
 
 _ELEMENT_NUMBERS = {sym: idx for idx, sym in enumerate(_ELEMENTS) if idx > 0}
 
@@ -47,7 +52,6 @@ _CHUNK_VALUES = 1_000_000
 _LOWEST_OCCUPATION = -0.5
 #: Largest deviation of the number of electrons from a whole number.
 _WHOLE_ELECTRONS = 0.05
-_THREADS = min(4, max(1, os.cpu_count() or 1))
 #: Upper bound on 3D grid points. The grid retains two float64 arrays
 #: (rho, elf) = 16 bytes/point, so 32M points retain ~512 MB; slab
 #: futures and isosurface/PyVista copies add roughly another
@@ -264,7 +268,9 @@ def _channel_quantities(phi, first, occ):
     return rho, grad_sq, g_kin
 
 
-def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None, _cancelled=None):
+def evaluate_points(
+    wfn, points, chunk=_CHUNK, spin_polarized=None, _cancelled=None, _axes=None
+):
     """Return (rho, elf) at *points* (bohr, shape (N, 3)).
 
     Uses the spin-polarized Savin ELF when alpha/beta spin occupations are known
@@ -276,6 +282,8 @@ def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None, _cancelled=N
     rho but not in ELF: it has no orbitals, so its kinetic energy density is
     unknown, and mixing it into rho/grad rho alone would inflate ELF near
     the core. ELF is therefore the valence (orbital) ELF in that case.
+
+    Points that form a small grid are evaluated faster with its *_axes* (x, y, z).
     """
     if chunk <= 0:
         raise ValueError("Chunk size must be positive.")
@@ -297,6 +305,8 @@ def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None, _cancelled=N
     )
     has_core = len(wfn.core_centers) > 0
     chunk = min(chunk, max(1, _CHUNK_VALUES // max(1, len(wfn.exponents))))
+    if _axes is not None:
+        chunk = n
 
     rho_out = np.empty(n, dtype=float)
     elf_out = np.empty(n, dtype=float)
@@ -308,7 +318,10 @@ def evaluate_points(wfn, points, chunk=_CHUNK, spin_polarized=None, _cancelled=N
             wfn.before_chunk()
         end = min(start + chunk, n)
         part = pts[start:end]
-        phi, first, _ = wfn._fast_terms(part, False)
+        if _axes is None:
+            phi, first, _ = wfn._fast_terms(part, False)
+        else:
+            phi, *first = wfn.block_orbitals(*_axes, 1)
         core_rho = wfn._core(part)[0] if has_core else None
 
         elf = np.zeros(len(part), dtype=float)
@@ -387,49 +400,32 @@ def compute_grid(wfn, spacing=0.20, margin=3.0, progress=None, cancelled=None):
             f"Grid would hold {nx * ny * nz:,} points; increase the spacing "
             f"or reduce the margin (limit {MAX_GRID_POINTS:,})."
         )
-    yy, zz = np.meshgrid(ys, zs, indexing="ij")
-    yz = np.column_stack([yy.ravel(), zz.ravel()])
-    plane_n = len(yz)
     open_shell = is_open_shell(wfn)
     valence_elf = has_ecp(wfn)
+    shape = (nx, ny, nz)
+    rho_grid = np.empty(shape, dtype=float)
+    elf_grid = np.empty(shape, dtype=float)
 
-    def eval_slab(ix):
-        if cancelled is not None and cancelled():
-            return None
-        pts = np.empty((plane_n, 3), dtype=float)
-        pts[:, 0] = xs[ix]
-        pts[:, 1:] = yz
+    def eval_block(block):
+        axes = [axis[part] for axis, part in zip((xs, ys, zs), block)]
+        size = [len(axis) for axis in axes]
         try:
-            rho, elf_vals = evaluate_points(wfn, pts, _cancelled=cancelled)
+            rho, elf_vals = evaluate_points(
+                wfn, block_points(*axes), _cancelled=cancelled, _axes=axes
+            )
         except _Cancelled:
-            return None
-        return ix, rho.reshape(ny, nz), elf_vals.reshape(ny, nz)
+            return False
+        rho_grid[block] = rho.reshape(size)
+        elf_grid[block] = elf_vals.reshape(size)
+        return True
 
-    rho_grid = np.empty((nx, ny, nz), dtype=float)
-    elf_grid = np.empty((nx, ny, nz), dtype=float)
-    if progress is not None:
-        progress("Evaluating ELF grid...", 0.0)
+    def report(fraction):
+        if progress is not None:
+            progress("Evaluating ELF grid...", fraction)
 
-    done = 0
-    pool = ThreadPoolExecutor(max_workers=_THREADS)
-    completed = False
-    try:
-        futures = [pool.submit(eval_slab, ix) for ix in range(nx)]
-        for fut in futures:
-            if cancelled is not None and cancelled():
-                return None
-            res = fut.result()
-            if res is None:
-                return None
-            ix, r_s, e_s = res
-            rho_grid[ix] = r_s
-            elf_grid[ix] = e_s
-            done += 1
-            if progress is not None:
-                progress("Evaluating ELF grid...", done / nx)
-        completed = True
-    finally:
-        pool.shutdown(wait=completed, cancel_futures=not completed)
+    report(0.0)
+    if not evaluate_blocks(shape, eval_block, report, cancelled):
+        return None
 
     origin = np.array([xs[0], ys[0], zs[0]], dtype=float)
     return ElfGrid(
